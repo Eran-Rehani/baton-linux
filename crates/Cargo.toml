@@ -4,6 +4,7 @@ members = [
   "baton-sys",
   "baton-secrets",
   "baton-index",
+  "baton-core-rs",
 ]
 
 [profile.release]

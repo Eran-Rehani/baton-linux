@@ -9,7 +9,7 @@ install -m 755 "$SRC/bin/baton-core" "$HOME/.local/bin/baton-core"
 rm -rf "$HOME/.local/share/baton/ui"
 cp -R "$SRC/share/baton/ui" "$HOME/.local/share/baton/ui"
 
-for helper in baton-sys baton-secrets baton-index; do
+for helper in baton-sys baton-secrets baton-index baton-core-rs; do
   if [ -x "crates/target/release/$helper" ]; then
     install -m 755 "crates/target/release/$helper" "$HOME/.local/bin/$helper"
     echo "Installed Rust helper to ~/.local/bin/$helper"

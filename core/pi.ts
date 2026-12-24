@@ -210,7 +210,9 @@ export async function scanPiMetas(dir = PI_SESSIONS): Promise<PiSessionMeta[]> {
               tokCacheR: Number(s.tok_cache_r) || 0,
               tokCacheW: Number(s.tok_cache_w) || 0,
               cost: typeof s.cost === "number" ? s.cost : null,
-              texts: Array.isArray(s.texts) ? s.texts.map(String) : [],
+              texts: Array.isArray(s.texts)
+                ? s.texts.map((x: any) => (typeof x === "string" ? x : String(x?.text || ""))).filter(Boolean)
+                : [],
             });
           }
         } catch {}

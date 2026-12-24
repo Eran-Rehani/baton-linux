@@ -55,21 +55,24 @@ fn read_secret_stdin() -> Result<Zeroizing<Vec<u8>>, &'static str> {
     Ok(Zeroizing::new(buf))
 }
 
+async fn find_all_matching<'a>(
+    ss: &'a SecretService<'a>,
+    id: &str,
+) -> Result<Vec<secret_service::Item<'a>>, &'static str> {
+    let res = ss
+        .search_items(attrs(id))
+        .await
+        .map_err(|_| "system keyring search failed")?;
+    let mut found = res.unlocked;
+    found.extend(res.locked);
+    Ok(found)
+}
+
 async fn cmd_get(id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, &'static str> {
     let ss = SecretService::connect(EncryptionType::Dh)
         .await
         .map_err(|_| "system keyring unavailable")?;
-    let collection = ss
-        .get_default_collection()
-        .await
-        .map_err(|_| "system keyring default collection unavailable")?;
-    if collection.is_locked().await.map_err(|_| "system keyring lock check failed")? {
-        collection.unlock().await.map_err(|_| "system keyring could not be unlocked")?;
-    }
-    let items = collection
-        .search_items(attrs(id))
-        .await
-        .map_err(|_| "system keyring search failed")?;
+    let items = find_all_matching(&ss, id).await?;
     if items.is_empty() {
         return Ok(None);
     }
@@ -116,28 +119,15 @@ async fn cmd_drop(id: &str) -> Result<(), &'static str> {
     let ss = SecretService::connect(EncryptionType::Dh)
         .await
         .map_err(|_| "system keyring unavailable")?;
-    let collection = ss
-        .get_default_collection()
-        .await
-        .map_err(|_| "system keyring default collection unavailable")?;
-    if collection.is_locked().await.map_err(|_| "system keyring lock check failed")? {
-        collection.unlock().await.map_err(|_| "system keyring could not be unlocked")?;
-    }
-    let items = collection
-        .search_items(attrs(id))
-        .await
-        .map_err(|_| "system keyring search failed")?;
+    let items = find_all_matching(&ss, id).await?;
     for item in items {
         if item.is_locked().await.map_err(|_| "keyring item lock check failed")? {
             item.unlock().await.map_err(|_| "keyring item could not be unlocked")?;
         }
         item.delete().await.map_err(|_| "system keyring delete failed")?;
     }
-    // Confirm absence after deletion.
-    let left = collection
-        .search_items(attrs(id))
-        .await
-        .map_err(|_| "system keyring verification failed")?;
+    // Confirm absence across all collections after deletion.
+    let left = find_all_matching(&ss, id).await?;
     if !left.is_empty() {
         return Err("keyring entry still present after deletion");
     }

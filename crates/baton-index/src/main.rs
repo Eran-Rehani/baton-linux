@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -7,8 +8,11 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TEXTS: usize = 40;
+
 #[derive(Serialize)]
-struct PiSummary {
+struct SessionSummary {
     id: String,
     path: String,
     cwd: String,
@@ -26,7 +30,15 @@ struct PiSummary {
     tok_cache_r: u64,
     tok_cache_w: u64,
     cost: Option<f64>,
-    texts: Vec<String>,
+    texts: Vec<IndexedText>,
+}
+
+#[derive(Serialize)]
+struct IndexedText {
+    id: String,
+    role: &'static str,
+    ts: i64,
+    text: String,
 }
 
 fn text_of(v: &Value) -> String {
@@ -71,21 +83,145 @@ fn file_mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Parse either epoch milliseconds (number) or a minimal ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS`).
+fn parse_ts(v: Option<&Value>) -> Option<i64> {
+    let val = v?;
+    if let Some(n) = val.as_i64() {
+        return (n > 0).then_some(n);
+    }
+    let s = val.as_str()?;
+    // Parse YYYY-MM-DDTHH:MM:SS(.sss)?Z without pulling in chrono.
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let mi: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant days_from_civil
+    let y_adj = if mo <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let mut ms = (days * 86_400 + h * 3600 + mi * 60 + sec) * 1000;
+    if let Some(rest) = s.get(19..).and_then(|r| r.strip_prefix('.')) {
+        let frac: String = rest.chars().take(3).take_while(|c| c.is_ascii_digit()).collect();
+        if !frac.is_empty() {
+            let padded = format!("{frac:0<3}");
+            if let Ok(fms) = padded.parse::<i64>() {
+                ms += fms;
+            }
+        }
+    }
+    Some(ms)
+}
 
-fn parse_pi_file(path: &Path) -> Option<PiSummary> {
+fn push_text(texts: &mut Vec<IndexedText>, item: IndexedText) {
+    if texts.len() >= MAX_TEXTS {
+        texts.remove(0);
+    }
+    texts.push(item);
+}
+
+/// Read JSONL records from a regular file (verified on opened descriptor) with bounded line size.
+fn read_records(path: &Path) -> Option<(Vec<Value>, i64)> {
     let f = File::open(path).ok()?;
-    // Verify regular file on the opened descriptor to avoid blocking on FIFOs/devices.
     if !f.metadata().ok()?.is_file() {
         return None;
     }
-    let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mtime = file_mtime_ms(path);
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut records = Vec::new();
+    let mut line = Vec::with_capacity(4096);
+    loop {
+        line.clear();
+        let n = (&mut reader).take((MAX_LINE_BYTES + 1) as u64).read_until(b'\n', &mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            let mut sink = [0u8; 4096];
+            loop {
+                match reader.read(&mut sink) {
+                    Ok(0) => break,
+                    Ok(k) if sink[..k].contains(&b'\n') => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            continue;
+        }
+        let Ok(trimmed) = std::str::from_utf8(&line).map(str::trim) else {
+            continue;
+        };
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(o) = serde_json::from_str::<Value>(trimmed) {
+            records.push(o);
+        }
+    }
+    Some((records, mtime))
+}
 
+/// Reconstruct the active branch ending at the last record via parentId links.
+/// Falls back to physical order if no parentId links exist.
+fn active_branch<'a>(records: &'a [Value]) -> Vec<&'a Value> {
+    let mut by_id: HashMap<&'a str, &'a Value> = HashMap::new();
+    let mut has_parent = false;
+    let mut last_id: Option<&'a str> = None;
+    for r in records {
+        if let Some(id) = r.get("id").and_then(|x| x.as_str()) {
+            by_id.insert(id, r);
+            last_id = Some(id);
+        }
+        if r.get("parentId").and_then(|x| x.as_str()).is_some() {
+            has_parent = true;
+        }
+    }
+    if !has_parent {
+        return records.iter().collect();
+    }
+    let Some(mut cur) = last_id else {
+        return records.iter().collect();
+    };
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(node) = by_id.get(cur) {
+        if !seen.insert(cur) {
+            break; // cycle guard
+        }
+        chain.push(*node);
+        match node.get("parentId").and_then(|x| x.as_str()) {
+            Some(p) if by_id.contains_key(p) => cur = p,
+            _ => break,
+        }
+    }
+    chain.reverse();
+    // Always preserve the session header record if it wasn't linked as an ancestor.
+    if let Some(hdr) = records.iter().find(|r| r.get("type").and_then(|t| t.as_str()) == Some("session")) {
+        if chain.first().and_then(|r| r.get("type").and_then(|t| t.as_str())) != Some("session") {
+            chain.insert(0, hdr);
+        }
+    }
+    chain
+}
+
+fn parse_pi_records(path: &Path, records: &[Value], mtime: i64) -> Option<SessionSummary> {
+    let branch = active_branch(records);
     let mut id = String::new();
     let mut cwd = String::new();
     let mut created = mtime;
     let mut updated = mtime;
+    let mut has_created = false;
     let mut model = String::new();
     let mut effort = String::new();
     let mut first_prompt = String::new();
@@ -98,38 +234,19 @@ fn parse_pi_file(path: &Path) -> Option<PiSummary> {
     let mut tok_cache_w = 0u64;
     let mut cost = 0.0f64;
     let mut has_cost = false;
-    let mut texts: Vec<String> = Vec::new();
+    let mut texts: Vec<IndexedText> = Vec::new();
 
-    let mut line = Vec::with_capacity(4096);
-    loop {
-        line.clear();
-        let n = (&mut reader).take((MAX_LINE_BYTES + 1) as u64).read_until(b'\n', &mut line).ok()?;
-        if n == 0 {
-            break;
-        }
-        if line.len() > MAX_LINE_BYTES {
-            // Drain the rest of the oversized line without retaining it.
-            let mut sink = [0u8; 4096];
-            loop {
-                match reader.read(&mut sink) {
-                    Ok(0) => break,
-                    Ok(k) if sink[..k].contains(&b'\n') => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
+    for (idx, o) in branch.iter().enumerate() {
+        let top_ts = parse_ts(o.get("timestamp"));
+        if let Some(ms) = top_ts {
+            if ms > updated {
+                updated = ms;
             }
-            continue;
+            if !has_created {
+                created = ms;
+                has_created = true;
+            }
         }
-        let trimmed = match std::str::from_utf8(&line) {
-            Ok(s) => s.trim(),
-            Err(_) => continue,
-        };
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(o) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
         match o.get("type").and_then(|t| t.as_str()) {
             Some("session") => {
                 if let Some(s) = o.get("id").and_then(|x| x.as_str()) {
@@ -157,14 +274,15 @@ fn parse_pi_file(path: &Path) -> Option<PiSummary> {
                 let Some(m) = o.get("message") else {
                     continue;
                 };
-                if let Some(ms) = m.get("timestamp").and_then(|x| x.as_i64()) {
-                    if ms > updated {
-                        updated = ms;
-                    }
-                    if created == mtime && ms > 0 {
-                        created = ms;
-                    }
+                let ts = top_ts.or_else(|| parse_ts(m.get("timestamp"))).unwrap_or(mtime);
+                if ts > updated {
+                    updated = ts;
                 }
+                let item_id = o
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("pi_{idx}"));
                 match m.get("role").and_then(|r| r.as_str()) {
                     Some("user") => {
                         turns += 1;
@@ -174,12 +292,15 @@ fn parse_pi_file(path: &Path) -> Option<PiSummary> {
                                 first_prompt = clip(&t, 400);
                             }
                             preview = one_line(&t, 160);
-                            if texts.len() < 40 {
-                                texts.push(clip(&t, 4000));
-                            } else {
-                                texts.remove(0);
-                                texts.push(clip(&t, 4000));
-                            }
+                            push_text(
+                                &mut texts,
+                                IndexedText {
+                                    id: item_id,
+                                    role: "user",
+                                    ts,
+                                    text: clip(&t, 4000),
+                                },
+                            );
                         }
                     }
                     Some("assistant") => {
@@ -192,16 +313,21 @@ fn parse_pi_file(path: &Path) -> Option<PiSummary> {
                             effort = e.to_string();
                         }
                         if let Some(arr) = m.get("content").and_then(|c| c.as_array()) {
-                            for b in arr {
+                            for (part, b) in arr.iter().enumerate() {
                                 match b.get("type").and_then(|t| t.as_str()) {
                                     Some("text") => {
                                         if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
                                             if !t.trim().is_empty() {
                                                 preview = one_line(t, 160);
-                                                if texts.len() >= 40 {
-                                                    texts.remove(0);
-                                                }
-                                                texts.push(clip(t, 4000));
+                                                push_text(
+                                                    &mut texts,
+                                                    IndexedText {
+                                                        id: format!("{item_id}_t{}", part + 1),
+                                                        role: "assistant",
+                                                        ts,
+                                                        text: clip(t, 4000),
+                                                    },
+                                                );
                                             }
                                         }
                                     }
@@ -237,7 +363,7 @@ fn parse_pi_file(path: &Path) -> Option<PiSummary> {
         return None;
     }
     let title = one_line(if first_prompt.is_empty() { "Pi session" } else { &first_prompt }, 80);
-    Some(PiSummary {
+    Some(SessionSummary {
         id,
         path: path.to_string_lossy().to_string(),
         cwd,
@@ -259,7 +385,128 @@ fn parse_pi_file(path: &Path) -> Option<PiSummary> {
     })
 }
 
-fn scan_pi(dir: &Path) {
+fn parse_claude_records(path: &Path, records: &[Value], mtime: i64) -> Option<SessionSummary> {
+    let id = path.file_stem()?.to_str()?.to_string();
+    let mut cwd = String::new();
+    let mut created = mtime;
+    let mut updated = mtime;
+    let mut has_created = false;
+    let mut model = String::new();
+    let mut first_prompt = String::new();
+    let mut preview = String::new();
+    let mut turns = 0u32;
+    let mut tools = 0u32;
+    let mut tok_in = 0u64;
+    let mut tok_out = 0u64;
+    let mut tok_cache_r = 0u64;
+    let mut tok_cache_w = 0u64;
+    let mut texts: Vec<IndexedText> = Vec::new();
+
+    for (idx, o) in records.iter().enumerate() {
+        if cwd.is_empty() {
+            if let Some(c) = o.get("cwd").and_then(|x| x.as_str()) {
+                cwd = c.to_string();
+            }
+        }
+        let ts = parse_ts(o.get("timestamp")).unwrap_or(mtime);
+        if !has_created && o.get("timestamp").is_some() {
+            created = ts;
+            has_created = true;
+        }
+        if ts > updated {
+            updated = ts;
+        }
+        let item_id = o
+            .get("uuid")
+            .and_then(|x| x.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("cl_{idx}"));
+        match o.get("type").and_then(|t| t.as_str()) {
+            Some("user") => {
+                if let Some(msg) = o.get("message") {
+                    let t = text_of(msg.get("content").unwrap_or(&Value::Null)).trim().to_string();
+                    if !t.is_empty() {
+                        turns += 1;
+                        if first_prompt.is_empty() {
+                            first_prompt = clip(&t, 400);
+                        }
+                        preview = one_line(&t, 160);
+                        push_text(
+                            &mut texts,
+                            IndexedText {
+                                id: item_id,
+                                role: "user",
+                                ts,
+                                text: clip(&t, 4000),
+                            },
+                        );
+                    }
+                }
+            }
+            Some("assistant") => {
+                if let Some(msg) = o.get("message") {
+                    if let Some(m) = msg.get("model").and_then(|x| x.as_str()) {
+                        model = m.to_string();
+                    }
+                    if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+                        for (part, b) in arr.iter().enumerate() {
+                            match b.get("type").and_then(|t| t.as_str()) {
+                                Some("text") => {
+                                    if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                        if !t.trim().is_empty() {
+                                            preview = one_line(t, 160);
+                                            push_text(
+                                                &mut texts,
+                                                IndexedText {
+                                                    id: format!("{item_id}_t{}", part + 1),
+                                                    role: "assistant",
+                                                    ts,
+                                                    text: clip(t, 4000),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                Some("tool_use") => tools += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(u) = msg.get("usage") {
+                        tok_in += u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        tok_out += u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        tok_cache_r += u.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        tok_cache_w += u.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let title = one_line(if first_prompt.is_empty() { "Claude session" } else { &first_prompt }, 80);
+    Some(SessionSummary {
+        id,
+        path: path.to_string_lossy().to_string(),
+        cwd,
+        title: title.clone(),
+        preview: if preview.is_empty() { title } else { preview },
+        first_prompt,
+        model,
+        effort: String::new(),
+        created,
+        updated,
+        turns,
+        tools,
+        tok_in,
+        tok_out,
+        tok_cache_r,
+        tok_cache_w,
+        cost: None,
+        texts,
+    })
+}
+
+fn scan_dir(dir: &Path, kind: &str) {
     if !dir.exists() {
         return;
     }
@@ -274,7 +521,15 @@ fn scan_pi(dir: &Path) {
             continue;
         };
         if entry.file_type().is_file() && entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            if let Some(s) = parse_pi_file(entry.path()) {
+            let Some((records, mtime)) = read_records(entry.path()) else {
+                continue;
+            };
+            let summary = match kind {
+                "pi" => parse_pi_records(entry.path(), &records, mtime),
+                "claude" => parse_claude_records(entry.path(), &records, mtime),
+                _ => None,
+            };
+            if let Some(s) = summary {
                 if let Ok(json) = serde_json::to_string(&s) {
                     println!("{json}");
                 }
@@ -287,20 +542,24 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("scan-pi") => {
-            let dir = args
-                .get(1)
-                .map(|s| Path::new(s).to_path_buf())
-                .unwrap_or_else(|| {
-                    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                    Path::new(&home).join(".pi/agent/sessions")
-                });
-            scan_pi(&dir);
+            let dir = args.get(1).map(|s| Path::new(s).to_path_buf()).unwrap_or_else(|| {
+                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                Path::new(&home).join(".pi/agent/sessions")
+            });
+            scan_dir(&dir, "pi");
+        }
+        Some("scan-claude") => {
+            let dir = args.get(1).map(|s| Path::new(s).to_path_buf()).unwrap_or_else(|| {
+                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                Path::new(&home).join(".claude/projects")
+            });
+            scan_dir(&dir, "claude");
         }
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
         }
         _ => {
-            eprintln!("usage: baton-index <scan-pi [sessions_dir] | --version>");
+            eprintln!("usage: baton-index <scan-pi [dir] | scan-claude [dir] | --version>");
             std::process::exit(2);
         }
     }
@@ -309,10 +568,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn clip_and_one_line_handle_unicode() {
         assert_eq!(one_line("  hello\n\tworld  ", 20), "hello world");
         assert_eq!(clip("héllo world", 6), "héllo…");
+    }
+
+    #[test]
+    fn iso_timestamp_parsing() {
+        let v = json!("2026-12-24T21:30:00.500Z");
+        let ms = parse_ts(Some(&v)).unwrap();
+        assert!(ms > 1_798_000_000_000);
+        assert_eq!(ms % 1000, 500);
+    }
+
+    #[test]
+    fn active_branch_excludes_abandoned_siblings() {
+        let recs = vec![
+            json!({"type": "session", "id": "s1", "cwd": "/tmp"}),
+            json!({"type": "message", "id": "m1", "parentId": null, "message": {"role": "user", "content": "root"}}),
+            json!({"type": "message", "id": "m2_dead", "parentId": "m1", "message": {"role": "user", "content": "abandoned branch"}}),
+            json!({"type": "message", "id": "m2_live", "parentId": "m1", "message": {"role": "user", "content": "active branch"}}),
+        ];
+        let s = parse_pi_records(Path::new("/tmp/s1.jsonl"), &recs, 1000).unwrap();
+        assert_eq!(s.turns, 2);
+        assert!(s.texts.iter().any(|t| t.text == "active branch"));
+        assert!(!s.texts.iter().any(|t| t.text == "abandoned branch"));
+    }
+
+    #[test]
+    fn claude_summary_parses_usage_and_tools() {
+        let recs = vec![
+            json!({"type": "user", "uuid": "u1", "cwd": "/home/test", "timestamp": "2026-12-24T10:00:00Z", "message": {"content": "hello"}}),
+            json!({"type": "assistant", "uuid": "a1", "timestamp": "2026-12-24T10:00:05Z", "message": {"model": "claude-opus-4", "content": [{"type": "text", "text": "hi"}, {"type": "tool_use", "name": "bash"}], "usage": {"input_tokens": 100, "output_tokens": 50}}}),
+        ];
+        let s = parse_claude_records(Path::new("/tmp/abc.jsonl"), &recs, 1000).unwrap();
+        assert_eq!(s.id, "abc");
+        assert_eq!(s.turns, 1);
+        assert_eq!(s.tools, 1);
+        assert_eq!(s.tok_in, 100);
+        assert_eq!(s.tok_out, 50);
     }
 }
