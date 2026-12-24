@@ -2,10 +2,11 @@
 name = "baton-core-rs"
 version = "2.1.0"
 edition = "2021"
-description = "Phase 3 Rust core server for Baton (loopback HTTP/WebSocket, token auth, UI serving)"
+description = "Phase 3 Rust core server for Baton (loopback HTTP/WS, SQLite/FTS5, token auth, UI serving)"
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 serde_json = "1.0"
 subtle = "2.6"
+rusqlite = { version = "0.32", features = ["bundled"] }
