@@ -2,5 +2,8 @@ node_modules/
 dist/
 releases/
 **/target/
+android/local.properties
+android/.gradle/
+android/app/build/
 .DS_Store
 *.log
