@@ -3,6 +3,7 @@ import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { account } from "../config.ts";
 import * as hub from "../hub.ts";
+import { openUrl } from "../platform.ts";
 import { DATA, log, now, oneLine, rid, run } from "../util.ts";
 import { service, type Changing, type Connection, type Reading, type Service } from "./catalog.ts";
 import { Failed } from "./client.ts";
@@ -34,7 +35,7 @@ const fail = (why: string): never => {
   throw new Http(why);
 };
 const openPage = async (url: string) => {
-  const r = await run([process.env.BATON_OPEN || "/usr/bin/open", url]);
+  const r = await openUrl(url, run);
   if (r.code) fail("The browser could not be opened");
 };
 const tidyKey = (s?: string) => (s || "").trim().replace(/^["']|["']$/g, "");

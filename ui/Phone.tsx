@@ -197,7 +197,13 @@ function Pair() {
     try {
       await post("/pair", {
         code: c,
-        name: /iPad/.test(navigator.userAgent) ? "iPad" : /iPhone/.test(navigator.userAgent) ? "iPhone" : "Phone",
+        name: /iPad/.test(navigator.userAgent)
+          ? "iPad"
+          : /iPhone/.test(navigator.userAgent)
+            ? "iPhone"
+            : /Android/.test(navigator.userAgent)
+              ? "Android"
+              : "Phone",
       });
       await enter();
     } catch (e: any) {

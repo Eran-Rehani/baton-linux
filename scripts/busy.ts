@@ -12,7 +12,12 @@ const count = (n: number, what: string) => `${n} agent${n > 1 ? "s" : ""} ${what
 
 /** One look: "off", "free", or in words what must not be interrupted. */
 async function look(close: boolean): Promise<string> {
-  const c = await Bun.file(join(homedir(), "Library/Application Support/Baton/core.json"))
+  const base =
+    process.env.BATON_DATA ||
+    (process.platform === "darwin"
+      ? join(homedir(), "Library/Application Support/Baton")
+      : join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "baton"));
+  const c = await Bun.file(join(base, "core.json"))
     .json()
     .catch(() => null);
   if (!c?.port || !c.token) return "off";

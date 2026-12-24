@@ -1,0 +1,178 @@
+use gtk::prelude::*;
+use gtk::{Application, ApplicationWindow};
+use serde_json::Value;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use webkit2gtk::{
+    NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType,
+    SettingsExt, URIRequestExt, WebView, WebViewExt,
+};
+
+fn data_dir() -> PathBuf {
+    if let Ok(d) = env::var("BATON_DATA") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if xdg.starts_with('/') {
+            return PathBuf::from(xdg).join("baton");
+        }
+    }
+    PathBuf::from(home).join(".local/share/baton")
+}
+
+fn read_core_url() -> Option<String> {
+    let raw = fs::read_to_string(data_dir().join("core.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let port = v.get("port")?.as_u64()?;
+    let token = v.get("token")?.as_str()?;
+    let pid = v.get("pid").and_then(|x| x.as_i64())?;
+    if pid <= 0 || token.is_empty() {
+        return None;
+    }
+    // Check process is alive on Linux via /proc/<pid>
+    if !PathBuf::from(format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}/?t={token}"))
+}
+
+fn core_bin() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("baton-core");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".local/bin/baton-core")
+}
+
+fn ensure_core_url() -> Result<String, String> {
+    if let Some(url) = read_core_url() {
+        return Ok(url);
+    }
+    let bin = core_bin();
+    if !bin.exists() {
+        return Err(format!("baton-core not found at {}", bin.display()));
+    }
+    Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start baton-core: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        if let Some(url) = read_core_url() {
+            return Ok(url);
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Err("baton-core did not become ready within 12s".into())
+}
+
+fn open_external(uri: &str) {
+    if uri.starts_with("https://") || uri.starts_with("http://") || uri.starts_with("mailto:") {
+        let _ = Command::new("/usr/bin/xdg-open")
+            .arg(uri)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+fn build_ui(app: &Application) {
+    let url = match ensure_core_url() {
+        Ok(u) => u,
+        Err(msg) => {
+            eprintln!("Baton: {msg}");
+            std::process::exit(1);
+        }
+    };
+    let origin = url
+        .split("/?t=")
+        .next()
+        .unwrap_or("http://127.0.0.1")
+        .to_string();
+
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("Baton")
+        .default_width(1320)
+        .default_height(880)
+        .build();
+
+    let webview = WebView::builder().is_ephemeral(true).build();
+
+    if let Some(settings) = WebViewExt::settings(&webview) {
+        settings.set_enable_javascript(true);
+        settings.set_enable_developer_extras(env::var("BATON_DEVTOOLS").is_ok());
+        settings.set_enable_smooth_scrolling(true);
+        settings.set_enable_page_cache(false);
+    }
+
+    // Route external links out to the user's browser; never navigate away from loopback core.
+    let allowed = origin.clone();
+    webview.connect_decide_policy(move |_view, decision, kind| {
+        if kind == PolicyDecisionType::NavigationAction || kind == PolicyDecisionType::NewWindowAction {
+            if let Some(nav) = decision.downcast_ref::<NavigationPolicyDecision>() {
+                #[allow(deprecated)]
+                if let Some(req) = nav.request() {
+                    if let Some(uri) = req.uri() {
+                        let s = uri.as_str();
+                        if !s.starts_with(&allowed) && !s.starts_with("about:") && !s.starts_with("blob:") && !s.starts_with("data:") {
+                            decision.ignore();
+                            open_external(s);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    });
+
+    // Update native window title when the app updates document.title.
+    let win_ref = window.clone();
+    webview.connect_title_notify(move |view| {
+        if let Some(t) = view.title() {
+            let s = t.as_str().trim();
+            win_ref.set_title(if s.is_empty() { "Baton" } else { s });
+        }
+    });
+
+    webview.load_uri(&url);
+    window.add(&webview);
+    window.show_all();
+}
+
+fn main() {
+    // On Linux with NVIDIA GPUs (especially Kepler/GTX 770), WebKitGTK 4.1 renders a blank window
+    // unless DMA-BUF / hardware compositing is disabled before GTK/WebKit initializes.
+    if env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && PathBuf::from("/proc/driver/nvidia/version").exists()
+    {
+        env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    if env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none()
+        && PathBuf::from("/proc/driver/nvidia/version").exists()
+    {
+        env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    }
+    let app = Application::builder()
+        .application_id("io.github.eranrehani.baton")
+        .build();
+    app.connect_activate(build_ui);
+    app.run();
+}

@@ -12,7 +12,11 @@ import { DATA, log, now, rid, run, writeJson } from "./util.ts";
 const TOKEN = process.env.BATON_TOKEN || rid(40);
 export const UI =
   process.env.BATON_UI ||
-  [join(process.execPath, "../../Resources/ui"), join(import.meta.dir, "../dist/ui")].find((p) => existsSync(p)) ||
+  [
+    join(process.execPath, "../../Resources/ui"),
+    join(process.execPath, "../../share/baton/ui"),
+    join(import.meta.dir, "../dist/ui"),
+  ].find((p) => existsSync(p)) ||
   "";
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",

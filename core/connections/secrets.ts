@@ -1,10 +1,12 @@
 // Logins of the connected accounts. They are in the macOS Keychain and in this process, and nowhere else: not in Baton's files, not in
 // the log, not on a command line, not in anything an agent or a client receives.
 import { existsSync, readFileSync } from "node:fs";
-import { log, run, sleep, writeJson } from "../util.ts";
+import { IS_LINUX, IS_MAC } from "../platform.ts";
+import { log, run, sleep, trustedHelper, writeJson } from "../util.ts";
 
 const SERVICE = "Baton connection",
-  /** The Keychain tool reads lines of 4096 characters and cuts the rest without a word. */ PIECE = 3000;
+  /** The Keychain tool reads lines of 4096 characters and secret-tool allocates 8192 bytes; keep pieces safely below both limits. */
+  PIECE = 3000;
 interface Store {
   get(id: string): Promise<string | null>;
   set(id: string, v: string): Promise<void>;
@@ -25,11 +27,54 @@ const keychain: Store = {
     await run(["/usr/bin/security", "delete-generic-password", "-s", SERVICE, "-a", id]);
   },
 };
-/** Tests use a file of their own; nothing of them reaches the real Keychain. */
+const batonSecretsBin = () => trustedHelper("baton-secrets");
+const libsecret: Store = {
+  async get(id) {
+    const rustBin = batonSecretsBin();
+    if (rustBin) {
+      const r = await run([rustBin, "get", id], { timeout: 15_000 });
+      if (r.timedOut || r.cut) throw new Error("The system keyring could not be read");
+      if (r.code === 44) return null; // unambiguous miss from baton-secrets
+      if (r.code !== 0) throw new Error("The system keyring could not be opened");
+      return r.out;
+    }
+    const r = await run(["/usr/bin/secret-tool", "lookup", "application", "baton", "account", id], { timeout: 15_000 });
+    if (r.timedOut || r.cut) throw new Error("The system keyring could not be read");
+    // Exit 1 with empty stdout/stderr is a candidate miss. Non-empty stderr or other exit codes fail closed.
+    if (r.code === 1 && !r.out && !r.err.trim()) return null;
+    if (r.code !== 0) throw new Error("The system keyring could not be opened");
+    return r.out.replace(/\n$/, "");
+  },
+  async set(id, v) {
+    const rustBin = batonSecretsBin();
+    if (rustBin) {
+      const r = await run([rustBin, "set", id], { stdin: v, timeout: 15_000 });
+      if (r.timedOut || r.cut || r.code !== 0) throw new Error("The system keyring did not accept the login");
+      return;
+    }
+    // Exact bytes via stdin: never pass secrets on argv, and reject any diagnostic (GNOME secret-tool warns on truncation).
+    const r = await run(
+      ["/usr/bin/secret-tool", "store", `--label=${SERVICE}`, "application", "baton", "account", id],
+      { stdin: v, timeout: 15_000 },
+    );
+    if (r.timedOut || r.cut || r.code !== 0 || r.err.trim()) throw new Error("The system keyring did not accept the login");
+  },
+  async drop(id) {
+    const rustBin = batonSecretsBin();
+    if (rustBin) {
+      const r = await run([rustBin, "drop", id], { timeout: 15_000 });
+      if (r.timedOut || r.cut || r.code !== 0) throw new Error("The system keyring could not remove the login");
+      return;
+    }
+    const r = await run(["/usr/bin/secret-tool", "clear", "application", "baton", "account", id], { timeout: 15_000 });
+    if (r.timedOut || r.cut || (r.code !== 0 && r.code !== 1)) throw new Error("The system keyring could not remove the login");
+  },
+};
+/** Tests use a file of their own; nothing of them reaches the real Keychain or system keyring. */
 const file = (path: string): Store => {
   const all = (): Record<string, string> => (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {});
   return {
-    get: async (id) => all()[id] ?? null,
+    get: async (id) => (Object.prototype.hasOwnProperty.call(all(), id) ? all()[id]! : null),
     set: async (id, v) => writeJson(path, { ...all(), [id]: v }),
     drop: async (id) => {
       const { [id]: _, ...rest } = all();
@@ -37,7 +82,18 @@ const file = (path: string): Store => {
     },
   };
 };
-const store = process.env.BATON_SECRETS ? file(process.env.BATON_SECRETS) : keychain;
+const unsupported: Store = {
+  async get() {
+    throw new Error("No supported system keyring on this platform");
+  },
+  async set() {
+    throw new Error("No supported system keyring on this platform");
+  },
+  async drop() {
+    throw new Error("No supported system keyring on this platform");
+  },
+};
+const store = process.env.BATON_SECRETS ? file(process.env.BATON_SECRETS) : IS_MAC ? keychain : IS_LINUX ? libsecret : unsupported;
 
 /** Names are Baton's own; anything else could mean something to the Keychain tool. */
 const clean = (id: string) => {
@@ -45,9 +101,13 @@ const clean = (id: string) => {
   return id;
 };
 /** The first piece says which others belong to it, so an interrupted change leaves the old login whole. */
+const MAX_PIECES = 200;
 const head = (v: string | null) => {
   const m = v?.match(/^([0-9a-f]{12}):(\d+):([A-Za-z0-9+/=]*)$/);
-  return m ? { tag: m[1], n: +m[2], first: m[3] } : null;
+  if (!m) return null;
+  const n = +m[2];
+  if (!Number.isInteger(n) || n < 1 || n > MAX_PIECES) return null;
+  return { tag: m[1], n, first: m[3] };
 };
 const piece = (id: string, tag: string, i: number) => `${id}.${tag}.${i}`;
 const known = new Map<string, unknown>();
@@ -85,10 +145,16 @@ const inLine = <T>(f: () => Promise<T>): Promise<T> => {
   return p;
 };
 async function read(id: string): Promise<string | null> {
-  const h = head(await store.get(id));
-  if (!h) return null;
+  const raw = await store.get(id);
+  if (raw === null) return null;
+  const h = head(raw);
+  if (!h) throw new Error("Stored login header is malformed");
   let s = h.first;
-  for (let i = 1; i < h.n; i++) s += (await store.get(piece(id, h.tag, i))) ?? "";
+  for (let i = 1; i < h.n; i++) {
+    const part = await store.get(piece(id, h.tag, i));
+    if (part === null) throw new Error("Stored login is incomplete");
+    s += part;
+  }
   return s;
 }
 export const secret = <T = any>(id: string): Promise<T | null> =>

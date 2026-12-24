@@ -1,5 +1,8 @@
 // What goes on in a session besides the conversation: shell commands that run, also in the background, and timers the agent has set.
-import { run } from "./util.ts";
+import { IS_LINUX } from "./platform.ts";
+import { run, trustedHelper } from "./util.ts";
+
+const batonSys = () => (IS_LINUX ? trustedHelper("baton-sys") : null);
 
 /** Claude Code starts every command with a snapshot of the owner's shell. Nothing else among its child processes looks like that. */
 const MARK = "shell-snapshots/snapshot-";
@@ -7,6 +10,17 @@ const MARK = "shell-snapshots/snapshot-";
 export async function countShells(pids: number[]): Promise<Map<number, number>> {
   const want = new Map(pids.map((p) => [p, 0]));
   if (!pids.length) return want;
+  const helper = batonSys();
+  if (helper) {
+    const r = await run([helper, "count-shells", ...pids.map(String)], { timeout: 4000 });
+    if (r.code === 0) {
+      try {
+        const obj = JSON.parse(r.out) as Record<string, number>;
+        for (const p of pids) if (typeof obj[String(p)] === "number") want.set(p, obj[String(p)]!);
+        return want;
+      } catch {}
+    }
+  }
   const r = await run(["/bin/ps", "-axo", "ppid=,command="], { timeout: 4000 });
   for (const l of r.out.split("\n")) {
     const m = /^\s*(\d+) /.exec(l),

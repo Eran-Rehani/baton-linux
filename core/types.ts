@@ -1,5 +1,5 @@
 // Shared between the core and the UI. No runtime imports here.
-export type Provider = "claude" | "codex" | "acp";
+export type Provider = "claude" | "codex" | "acp" | "pi";
 export type Status = "working" | "waiting" | "idle" | "starting" | "error" | "ended";
 /** Permission levels, provider-neutral. Each driver maps them to its own modes. */
 export type Access = "plan" | "ask" | "edits" | "auto" | "full";

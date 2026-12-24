@@ -1,0 +1,10 @@
+[package]
+name = "baton-secrets"
+version = "2.1.0"
+edition = "2021"
+description = "Native Linux Secret Service client for Baton (zero-on-drop, no argv secrets, no 8KB truncation)"
+
+[dependencies]
+secret-service = { version = "4.0", features = ["rt-async-io-crypto-rust"] }
+futures-lite = "2.3"
+zeroize = "1.8"

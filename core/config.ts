@@ -99,6 +99,20 @@ function defaults(): Account[] {
       terminal: "opencode",
       metered: ["google/", "deepseek/", "inception/", "anthropic/", "openrouter/"],
     },
+    {
+      id: "pi",
+      provider: "pi",
+      label: "Pi",
+      badge: "PI",
+      color: "purple",
+      family: "mixed",
+      group: "personal",
+      enabled: true,
+      bin: "pi",
+      configDir: "~/.pi/agent",
+      terminal: "pi",
+      metered: ["google/", "deepseek/", "inception/", "anthropic/", "openrouter/"],
+    },
   ];
 }
 const ACCOUNTS = join(DATA, "accounts.json"),

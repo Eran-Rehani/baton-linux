@@ -6,7 +6,8 @@ import { basename, join } from "node:path";
 import { kv } from "../db.ts";
 import { emit } from "../hub.ts";
 import { blobs } from "../tools.ts";
-import { DATA, clip, ensureDir, log, now, readJson, run, writeJson } from "../util.ts";
+import { IS_LINUX, openTerminalScript, openUrl, revealPath } from "../platform.ts";
+import { DATA, clip, ensureDir, log, now, readJson, rid, run, which, writeJson } from "../util.ts";
 import { CANCEL, ENDED, FILE, JOB, JOBID, LIST, LOG, PEEK, STATUS, file, isClosed, job, list, outcome, read } from "./probe.ts";
 import { address, alias, ask, interactive, scp } from "./ssh.ts";
 import type { Job, Kind, Machine, Place } from "./types.ts";
@@ -15,7 +16,9 @@ const FILE_ = join(DATA, "machines.json");
 /** Results of a blind study must not be seen before they are scored, wherever a copy lies. */
 const CLOSED = ["sealed-runs", "embargo"];
 const KNOWN: Place[] = [
-  { id: "mac", name: "This Mac", kind: "mac" },
+  IS_LINUX
+    ? { id: "mac", name: "This Machine", kind: "linux" }
+    : { id: "mac", name: "This Mac", kind: "mac" },
   {
     id: "cluster",
     name: "Cluster",
@@ -299,7 +302,7 @@ export async function fetchFile(id: unknown, path: unknown): Promise<string> {
     throw new Error(`Copying failed: ${clip(c.err.trim().split("\n").at(-1) || "no answer", 160)}`);
   }
   renameSync(part, to);
-  if (!process.env.BATON_KEEP) await run(["/usr/bin/open", "-R", to]); // not in tests
+  if (!process.env.BATON_KEEP) await revealPath(to, run); // not in tests
   return to;
 }
 
@@ -320,40 +323,63 @@ export function shell(id: unknown, which: unknown): string[] {
           : "",
   );
 }
-const MOONLIGHT = "/Applications/Moonlight.app/Contents/MacOS/Moonlight";
+const MOONLIGHT = IS_LINUX ? "moonlight" : "/Applications/Moonlight.app/Contents/MacOS/Moonlight";
 export async function screen(id: unknown): Promise<string | undefined> {
   const p = place(id);
   if (!p.screen || !p.ssh) throw new Error("No screen on this machine");
   const a = alias(p),
     // Other programs do not know SSH aliases, so they get the address behind it.
     host = await address(p);
+  if (!/^[A-Za-z0-9._:%\[\]-]+$/.test(host)) throw new Error("Invalid host address");
   if (p.screen.kind === "moonlight") {
-    if (!existsSync(MOONLIGHT)) throw new Error("Moonlight is not installed");
-    Bun.spawn([MOONLIGHT, "stream", host, p.screen.app || "Desktop"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
+    const ml = IS_LINUX ? which(MOONLIGHT) : existsSync(MOONLIGHT) ? MOONLIGHT : null;
+    if (!ml) throw new Error("Moonlight is not installed");
+    Bun.spawn([ml, "stream", host, p.screen.app || "Desktop"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
     return;
   }
-  if (p.screen.kind === "vnc") return void (await run(["/usr/bin/open", `vnc://${host}`]));
+  if (p.screen.kind === "vnc") {
+    const target = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    return void (await openUrl(`vnc://${target}`, run));
+  }
   // The machine shows its screen to itself only; a tunnel brings it here while the connection is open.
   const port = 13389,
-    t = await run([...interactive(p, "").filter((x) => x !== "-t" && x !== a), "-f", "-N", "-L", `127.0.0.1:${port}:127.0.0.1:3389`, a], {
-      timeout: 12_000,
-    });
-  if (t.code && !/address already in use|forwarding failed/i.test(t.err)) throw new Error(`${p.name} is not reachable`);
-  const o = await run(["/usr/bin/open", `rdp://full%20address=s:127.0.0.1:${port}`]);
+    t = await run(
+      [
+        ...interactive(p, "").filter((x) => x !== "-t" && x !== a),
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-f",
+        "-N",
+        "-L",
+        `127.0.0.1:${port}:127.0.0.1:3389`,
+        a,
+      ],
+      { timeout: 12_000 },
+    );
+  if (t.code) throw new Error(/address already in use|forwarding failed/i.test(t.err) ? `Local port ${port} is already in use` : `${p.name} is not reachable`);
+  if (IS_LINUX) {
+    const rdp = which("xfreerdp3") || which("xfreerdp");
+    if (!rdp) throw new Error("xfreerdp3 or xfreerdp is needed to show this screen");
+    Bun.spawn([rdp, `/v:127.0.0.1:${port}`], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
+    return;
+  }
+  const o = await openUrl(`rdp://full%20address=s:127.0.0.1:${port}`, run);
   if (o.code) throw new Error("Windows App is needed to show this screen");
 }
 /** The login is typed in Terminal, outside of Baton. */
 export async function login(id: unknown) {
   const p = place(id);
   if (!p.login) throw new Error("This machine needs no login");
-  const f = join(ensureDir(join(DATA, "run")), `login-${p.id}.command`);
-  writeFileSync(
-    f,
-    `#!/bin/zsh -l\nclear\necho "Login to ${p.name.replace(/[^\w ]/g, "")}"\n${p.login} && echo "Open. You can close this window."\n`,
-    { mode: 0o700 },
+  await openTerminalScript(
+    {
+      dir: join(DATA, "run"),
+      name: `login-${p.id}-${rid(6)}`,
+      cwd: homedir(),
+      body: `echo "Login to ${p.name.replace(/[^\w ]/g, "")}"\n${p.login} && echo "Open. You can close this window."`,
+    },
+    run,
+    which,
   );
-  const r = await run(["/usr/bin/open", "-a", "Terminal", f]);
-  if (r.code) throw new Error("Terminal could not be opened");
 }
 
 // ---------------------------------------------------------------- the owner's own additions

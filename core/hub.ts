@@ -10,6 +10,8 @@ import { account, accounts, prefs, profileDir, setPrefs } from "./config.ts";
 import { db, fts, kv } from "./db.ts";
 import type { Answer, Driver, Pass, Sink } from "./driver.ts";
 import { OpenCodeTranscript, ocFirst, ocIds, ocSessions, ocStamp, ocTexts, ocUsage } from "./opencode-db.ts";
+import { PiDriver, PiTranscript, listPiFiles, parsePiFile, probePi, scanPiMetas } from "./pi.ts";
+import { inhibitSleep } from "./platform.ts";
 import { check } from "./policy.ts";
 import { Transcript } from "./transcript.ts";
 import type { Access, Account, AccountCaps, Img, Item, Pending, Queued, Session, StartSpec, Status, Verdict } from "./types.ts";
@@ -391,6 +393,7 @@ function makeTranscript(uid: string): Transcript {
     ver = () => rows.get(uid)?.updated || 0;
   if (a.provider === "claude") return new ClaudeTranscript(r.path || findClaude(a, r.id) || "");
   if (a.provider === "codex") return new CodexTranscript(codexClient(a), r.id, ver);
+  if (a.provider === "pi") return new PiTranscript(r.path || "", ver);
   if (a.history === "opencode-db") return new OpenCodeTranscript(r.id);
   return new AcpTranscript(acpClient(a), r.id, () => r.cwd || HOME, ver);
 }
@@ -795,7 +798,14 @@ async function launch(
   if (l.tr instanceof OpenCodeTranscript) l.tr.hold = true;
   const access = o.access || "ask",
     opts = { ...o, account: a, access, pass: o.readOnly ? undefined : passes.issue(a.id, uid), transcript: l.tr!, sink: sink(uid) };
-  const d: Driver = a.provider === "claude" ? new ClaudeDriver(opts) : a.provider === "codex" ? new CodexDriver(opts) : new AcpDriver(opts);
+  const d: Driver =
+    a.provider === "claude"
+      ? new ClaudeDriver(opts)
+      : a.provider === "codex"
+        ? new CodexDriver(opts)
+        : a.provider === "pi"
+          ? new PiDriver(opts)
+          : new AcpDriver(opts);
   l.starting = (async () => {
     try {
       await d.start();
@@ -1099,6 +1109,7 @@ async function begin1(
       model,
       effort,
       access,
+      readOnly: spec.readOnly,
       resume: extra.resume,
       fork: extra.fork,
       addDirs: spec.addDirs,
@@ -1107,7 +1118,12 @@ async function begin1(
       sink: new Proxy(s, { get: (_t, k) => (cur as any)[k] }),
     };
     let cur: Sink = s;
-    const drv: Driver = a.provider === "codex" ? new CodexDriver(opts) : new AcpDriver(opts);
+    const drv: Driver =
+      a.provider === "codex"
+        ? new CodexDriver(opts)
+        : a.provider === "pi"
+          ? new PiDriver(opts)
+          : new AcpDriver(opts);
     try {
       await drv.start();
     } catch (e) {
@@ -1234,7 +1250,9 @@ export function refreshCaps(id: string, maxAge = 12 * 3600_000): Promise<Account
             ? await probeClaude(a)
             : a.provider === "codex"
               ? await codexClient(a).caps()
-              : await probeAcp(a, ensureDir(join(DATA, "probe")));
+              : a.provider === "pi"
+                ? await probePi(a)
+                : await probeAcp(a, ensureDir(join(DATA, "probe")));
         if (c.models.length) saveCaps(id, c);
         return c;
       } catch (e: any) {
@@ -1446,6 +1464,41 @@ function forget(a: Account, ids: Set<string>) {
 let ocSince = 0,
   ocAt = 0,
   ocUsedAt = 0;
+const piRun = shared<void>();
+export const scanPi = () =>
+  piRun(async () => {
+    const a = accounts.find((x) => x.provider === "pi" && x.enabled);
+    if (!a) return;
+    let changed = false;
+    for (const m of await scanPiMetas()) {
+      const uid = `${a.id}:${m.id}`;
+      const ch = upsertForeign(a, {
+        id: m.id,
+        cwd: m.cwd,
+        title: m.title,
+        preview: m.preview,
+        first: m.firstPrompt,
+        created: m.created,
+        updated: m.updated,
+        model: m.model,
+        effort: m.effort,
+        turns: m.turns,
+        tools: m.tools,
+        t: [m.tokIn, m.tokOut, m.tokCacheR, m.tokCacheW],
+        cost: m.cost,
+        origin: "",
+        path: m.path,
+      });
+      if (ch) {
+        changed = true;
+        db.transaction(() => {
+          fts.clear(uid);
+          for (let i = 0; i < m.texts.length; i++) fts.add(uid, `pi_${i}`, i === 0 ? "user" : "assistant", m.updated, m.texts[i]!);
+        })();
+      }
+    }
+    if (changed) emit({ t: "sessions" });
+  });
 const ocRun = shared<void>();
 /** Yields between sessions so the window never waits for it. */
 export const scanOpenCode = (full = false) =>
@@ -1657,7 +1710,7 @@ async function drainTexts() {
 }
 
 // ---------------------------------------------------------------- housekeeping
-let caf: ReturnType<typeof Bun.spawn> | null = null;
+let caf: { kill(): void } | null = null;
 export const working = () =>
   [...live.values()].filter(
     (l) => l.delivering > 0 || !!l.starting || !!l.ensuring || (l.driver && (l.status === "working" || l.status === "waiting" || l.bg > 0)),
@@ -1692,7 +1745,7 @@ export function tick() {
   for (const c of codexClients()) if (c.alive && !c.active && c.idleFor > 120_000 && !texts.length) c.close();
   for (const c of acpClients()) if (c.alive && !c.active && c.idleFor > 120_000) c.close();
   const busy = prefs.keepAwake && working().length > 0;
-  if (busy && !caf) caf = Bun.spawn(["/usr/bin/caffeinate", "-s", "-w", String(process.pid)], { stdout: "ignore", stderr: "ignore" });
+  if (busy && !caf) caf = inhibitSleep();
   else if (!busy && caf) {
     caf.kill();
     caf = null;
@@ -1706,6 +1759,7 @@ export async function indexOnce() {
   loadAll();
   await scanClaude();
   await scanOpenCode(true);
+  await scanPi();
   await scanServers(true);
   await shutdown();
 }
@@ -1725,6 +1779,7 @@ export async function begin() {
   // Housekeeping first: it must run even if reading the history fails.
   setInterval(() => readRegistry().catch((e) => log("registry", e)), 4000);
   setInterval(() => indexed && scanOpenCode().catch((e) => log("opencode", e)), 5000);
+  setInterval(() => indexed && scanPi().catch((e) => log("pi", e)), 10_000);
   setInterval(() => indexed && scanClaude().catch((e) => log("scan", e)), 90_000);
   setInterval(tick, 20_000);
   tidyUploads();
@@ -1773,6 +1828,7 @@ export async function begin() {
   indexed = true;
   emit({ t: "indexing", on: false });
   scanOpenCode().catch((e) => log("opencode", e));
+  scanPi().catch((e) => log("pi", e));
   setTimeout(
     () =>
       scanServers().then(async () => {

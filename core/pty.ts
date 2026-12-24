@@ -1,6 +1,7 @@
 // Embedded terminals: a login shell in the session's folder, with the same clean environment and account as the agent.
 import { existsSync } from "node:fs";
 import { accountEnv, account } from "./config.ts";
+import { interactiveShell } from "./platform.ts";
 import { HOME, agentEnv, rid } from "./util.ts";
 interface T {
   p: any;
@@ -16,7 +17,7 @@ export function openTerm(
   cols: number,
   rows: number,
   on: (id: string, d: string | null) => void,
-  cmd: string[] = ["/bin/zsh", "-il"],
+  cmd: string[] = interactiveShell(),
 ): string {
   const id = rid(),
     a = acc ? account(acc) : undefined,

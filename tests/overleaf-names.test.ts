@@ -9,7 +9,7 @@ afterAll(async () => {
   o.stop();
 });
 
-test("a name that changes only its case is the same file on a Mac, and stays", async () => {
+test.skipIf(process.platform !== "darwin")("a name that changes only its case is the same file on a Mac, and stays", async () => {
   const names = () => readdirSync(root + "/Flows").filter((f) => /^case/i.test(f));
   o.edit(A, { "case1.tex": "one\n", "case2.tex": "two\n" });
   await decide(change([{ path: "x1.tex", content: "x\n" }]), "ok");
@@ -34,7 +34,7 @@ test("a name that changes only its case is the same file on a Mac, and stays", a
   expect(here("case1.tex")).toBe("one, mine\n");
   write("Case1.tex", "one\n");
 });
-test("deleted, renamed and accented files, and links", async () => {
+test.skipIf(process.platform !== "darwin")("deleted, renamed and accented files, and links", async () => {
   o.edit(A, { "n.tex": "n\n" });
   await decide(change([{ path: "m0.tex", content: "0\n" }]), "ok");
   write("fig/é.tex".normalize("NFD"), "accent\n");

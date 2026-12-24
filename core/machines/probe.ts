@@ -37,7 +37,7 @@ exit 0
   linux: () => `echo @os; (. /etc/os-release; echo "$PRETTY_NAME")
 echo @up; cut -d. -f1 /proc/uptime
 echo @cpu; echo "$(awk '{print $1*100}' /proc/loadavg)|$(nproc)"
-echo @mem; awk '/^MemTotal/ {t=$2} /^MemAvailable/ {a=$2} END {print t*1024; print (t-a)*1024}' /proc/meminfo
+echo @mem; awk '/^MemTotal/ {t=$2} /^MemAvailable/ {a=$2} END {if (t && a) {printf "%.0f\\n%.0f\\n", t*1024, (t-a)*1024}}' /proc/meminfo
 D="/ /home"; ${DF} | sort -u
 echo @bat; for b in /sys/class/power_supply/BAT*; do [ -r "$b/capacity" ] && echo "$(cat "$b/capacity")% $(cat "$b/status")"; done
 ${GPU}

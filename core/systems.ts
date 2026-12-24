@@ -5,7 +5,8 @@ import { accounts, quotaBarApp } from "./config.ts";
 import { emit } from "./hub.ts";
 import { quotas } from "./quota.ts";
 import type { Monitor } from "./types.ts";
-import { HOME, clip, log, now, run, shared } from "./util.ts";
+import { IS_LINUX } from "./platform.ts";
+import { HOME, clip, log, now, run, shared, trustedHelper } from "./util.ts";
 
 const WB = join(HOME, "workspace"),
   INF = join(WB, "automation");
@@ -64,6 +65,77 @@ const mac: M = async () => {
     },
   ];
 };
+const linux: M = async () => {
+  const helper = trustedHelper("baton-sys");
+  if (helper) {
+    const r = await run([helper, "system-status", HOME], { timeout: 4000 });
+    if (r.code === 0) {
+      try {
+        const parsed = JSON.parse(r.out);
+        if (Array.isArray(parsed) && parsed.length) return parsed as Monitor[];
+      } catch {}
+    }
+  }
+  const [df, memText, psiText] = await Promise.all([
+    run(["/usr/bin/df", "-Pk", "--", HOME], { env: { ...process.env, LC_ALL: "C" } as any, timeout: 4000 }),
+    Promise.resolve(text("/proc/meminfo", 8000)),
+    Promise.resolve(text("/proc/pressure/memory", 1000)),
+  ]);
+  const kb = Number(df.out.split("\n")[1]?.trim().split(/\s+/)[3]);
+  const free = Number.isFinite(kb) && kb >= 0 ? Math.floor(kb / 1_048_576) : null;
+  const totalKb = Number(memText?.match(/^MemTotal:\s+(\d+)/m)?.[1]);
+  const availKb = Number(memText?.match(/^MemAvailable:\s+(\d+)/m)?.[1]);
+  const availPct = Number.isFinite(totalKb) && totalKb > 0 && Number.isFinite(availKb) ? Math.round((availKb / totalKb) * 100) : null;
+  const some10 = Number(psiText?.match(/^some .*avg10=([\d.]+)/m)?.[1]);
+  const full10 = Number(psiText?.match(/^full .*avg10=([\d.]+)/m)?.[1]);
+  const memState: Monitor["state"] =
+    availPct === null
+      ? "info"
+      : availPct < 5 || (Number.isFinite(full10) && full10 >= 5)
+        ? "bad"
+        : availPct < 10 || (Number.isFinite(some10) && some10 >= 10)
+          ? "warn"
+          : "ok";
+  const memDetail = Number.isFinite(some10)
+    ? `PSI some ${some10}% · full ${Number.isFinite(full10) ? full10 : 0}% (10s)`
+    : "Hibernated agents use no memory.";
+  let power: Monitor | null = null;
+  try {
+    const supplies = require("node:fs").readdirSync("/sys/class/power_supply") as string[];
+    const ac = supplies.find((n) => /^(AC|ACAD|ADP)/i.test(n));
+    const bat = supplies.find((n) => /^BAT/i.test(n));
+    const onAc = ac ? text(`/sys/class/power_supply/${ac}/online`, 16)?.trim() === "1" : null;
+    const pct = bat ? text(`/sys/class/power_supply/${bat}/capacity`, 16)?.trim() : null;
+    if (onAc !== null || pct !== null)
+      power = {
+        id: "power",
+        group: "This Machine",
+        label: "Power",
+        state: onAc ? "ok" : "info",
+        value: onAc ? "AC Power" : pct ? `Battery ${pct}%` : "Battery",
+      };
+  } catch {}
+  return [
+    {
+      id: "mem",
+      group: "This Machine",
+      label: "Memory available",
+      state: memState,
+      value: availPct === null ? "Unknown" : `${availPct}%`,
+      detail: memDetail,
+    },
+    {
+      id: "disk",
+      group: "This Machine",
+      label: "Free disk",
+      state: free === null ? "info" : free < 30 ? "bad" : free < 50 ? "warn" : "ok",
+      value: free === null ? "Unknown" : `${free} GB`,
+      detail: "Your floors: 50 GB soft, 30 GB hard.",
+    },
+    ...(power ? [power] : []),
+  ];
+};
+const localHost: M = () => (IS_LINUX ? linux() : mac());
 const link: M = async () => {
   const p = join(INF, "cluster/state/cluster_keepalive.log"),
     s = text(p, 8000);
@@ -271,7 +343,7 @@ export function refreshSystems(max = 20_000): Promise<Monitor[]> {
   if (now() - lastAt < max && last.length) return Promise.resolve(last);
   return busy(async () => {
     const r = await Promise.all(
-      [mac, link, runs, lease, camp, drive, jobs, bar, logins, sync].map((f) =>
+      [localHost, link, runs, lease, camp, drive, jobs, bar, logins, sync].map((f) =>
         f().catch((e) => {
           log("monitor", e);
           return null;

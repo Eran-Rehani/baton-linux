@@ -57,7 +57,7 @@ function Code({ url, stop }: { url: string; stop: () => void }) {
         <path d={pic.path} fill="#000" />
       </svg>
       <div>
-        <p>1. Scan with the iPhone's camera</p>
+        <p>1. Scan with your phone's camera</p>
         <p>2. Share › Add to Home Screen, then open Baton there</p>
         <p>3. Enter this code</p>
         <div class="pcode">{c && left ? `${c.code.slice(0, 4)} ${c.code.slice(4)}` : "–"}</div>
@@ -109,7 +109,7 @@ export function PhoneAccess() {
   return (
     <section>
       <h2>
-        iPhone
+        Phone
         <Info>
           Baton opens on your phone over your own Tailscale network, never over the internet. A paired phone can follow, answer, write,
           start and stop. It cannot open terminals, change settings, trust new folders or give full access.
@@ -122,7 +122,7 @@ export function PhoneAccess() {
               Get it
             </Btn>
           </Step>
-          <Step n={2} done={t.phones.length > 0} title="Tailscale on the iPhone" sub="Install it and sign in with the same account">
+          <Step n={2} done={t.phones.length > 0} title="Tailscale on your phone" sub="Install it (Android or iPhone) and sign in with the same account">
             <Btn sm onClick={() => web("https://apps.apple.com/app/tailscale/id1470499037")}>
               App Store
             </Btn>

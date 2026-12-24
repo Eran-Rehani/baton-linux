@@ -107,7 +107,10 @@ export function Systems() {
   useLook();
   const g = new Map<string, Monitor[]>();
   // What a card above already says is not repeated; a problem always is.
-  const said = (m: Monitor) => (m.group === "This Mac" || m.id === "jobs" || m.id === "cluster") && m.state !== "warn" && m.state !== "bad";
+  const said = (m: Monitor) =>
+    (m.group === "This Mac" || m.group === "This Machine" || m.id === "jobs" || m.id === "cluster") &&
+    m.state !== "warn" &&
+    m.state !== "bad";
   for (const m of systems.value) if (!said(m)) g.get(m.group)?.push(m) ?? g.set(m.group, [m]);
   const [out, setOut] = useState<string | null>(null),
     [busy, set] = useState("");

@@ -133,7 +133,7 @@ async function turn(t: string) {
   if (/^(overage )?long/.test(t)) for (let i = 0; i < 200 && !stop; i++) await Bun.sleep(20);
   if (/^(background|Repeat the runs)/.test(t)) {
     // what Claude Code does for a command in the background, and for a timer
-    Bun.spawn(["/bin/sh", "-c", ": shell-snapshots/snapshot-zsh-test.sh; sleep 20"], { stdout: "ignore", stderr: "ignore" });
+    Bun.spawn(["/bin/sh", "-c", ": shell-snapshots/snapshot-zsh-test.sh; sleep 20; :"], { stdout: "ignore", stderr: "ignore" });
     block({
       type: "tool_use",
       id: "toolu_wake",

@@ -16,6 +16,7 @@ import { insights, search } from "./insights.ts";
 import { check as verdict } from "./policy.ts";
 import { closeTerm, openTerm, resizeTerm, termCount, writeTerm } from "./pty.ts";
 import { check as sysCheck, monitors, refreshSystems } from "./systems.ts";
+import { openFile, openTerminalScript, revealPath, safeRoots } from "./platform.ts";
 import { DATA, HOME, ensureDir, expand, log, now, openMode, readJson, rid, run, tilde, which, within, writeJson } from "./util.ts";
 import { VERSION } from "./version.ts";
 
@@ -60,7 +61,7 @@ async function terminal(p: { uid?: string; account?: string; cwd?: string; login
         ? ` --resume ${shq(s.id)}`
         : a.provider === "codex"
           ? ` resume ${shq(s.id)}`
-          : a.history === "opencode-db"
+          : a.history === "opencode-db" || a.provider === "pi"
             ? ` --session ${shq(s.id)}`
             : ` --conversation ${shq(s.id)}`;
   const env =
@@ -69,14 +70,16 @@ async function terminal(p: { uid?: string; account?: string; cwd?: string; login
         ? `export CLAUDE_CONFIG_DIR=${shq(accountEnv(a).CLAUDE_CONFIG_DIR!)}\n`
         : "unset CLAUDE_CONFIG_DIR\n"
       : "";
-  const f = join(ensureDir(join(DATA, "run")), `${a.id}.command`);
-  writeFileSync(
-    f,
-    `#!/bin/zsh -l\nzmodload zsh/parameter\nfor v in \${(k)parameters}; do [[ $v == (ANTHROPIC_*|CLAUDE_CODE_*|CLAUDECODE|OPENAI_*|CODEX_*|GEMINI_*|GOOGLE_API*|GOOGLE_GENAI*|DEEPSEEK_*|OPENROUTER_*|MISTRAL_*|XAI_*|AI_GATEWAY*) ]] && unset $v; done\n${env}cd ${shq(cwd)} || exit 1\nclear\nexec ${shq(bin)}${args}\n`,
-    { mode: 0o700 },
+  await openTerminalScript(
+    {
+      dir: join(DATA, "run"),
+      name: `${a.id}-${rid(6)}`,
+      cwd,
+      body: `${env}exec ${shq(bin)}${args}`,
+    },
+    run,
+    which,
   );
-  const r = await run(["/usr/bin/open", "-a", "Terminal", f]);
-  if (r.code) throw new Error("Terminal could not be opened");
   return true;
 }
 export const boot = () => ({
@@ -100,7 +103,7 @@ export const boot = () => ({
 });
 export const safePath = (p: string) => {
   const r = realpathSync(expand(p));
-  if (!within(r, HOME) && !within(r, "/private/tmp") && !within(r, "/Volumes")) throw new Error("Outside your home folder");
+  if (!safeRoots().some((root) => within(r, root))) throw new Error("Outside your home folder");
   return r;
 };
 
@@ -167,7 +170,7 @@ export const rpc: Record<string, H> = {
         }.md`,
       );
     writeFileSync(f, await relay.exportMarkdown(p.uid), { mode: 0o600 });
-    await run(["/usr/bin/open", "-R", f]);
+    await revealPath(f, run);
     return tilde(f);
   },
   trigger: (p, c) => relay.addTrigger(p.when, p.do, p.label, c.device?.id),
@@ -220,14 +223,14 @@ export const rpc: Record<string, H> = {
     hub.emit({ t: "accounts", list: boot().accounts });
   },
   reveal: async (p) => {
-    await run(["/usr/bin/open", "-R", safePath(p.path)]);
+    await revealPath(safePath(p.path), run);
   },
   openPath: async (p) => {
     const f = safePath(p.path);
-    await run(["/usr/bin/open", ...(openMode(f, statSync(f)) === "reveal" ? ["-R"] : []), f]);
+    await (openMode(f, statSync(f)) === "reveal" ? revealPath(f, run) : openFile(f, run));
   },
   quotabar: async () => {
-    await run(["/usr/bin/open", quotaBarApp]);
+    if (existsSync(quotaBarApp)) await openFile(quotaBarApp, run);
   },
   folder: (p) => {
     const d = expand(p.path);

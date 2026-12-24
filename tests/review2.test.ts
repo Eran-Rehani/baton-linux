@@ -56,7 +56,7 @@ test("damaged files do not stop the start, and copies are counted once", async (
   expect(p.msgs).toBe(new Set(lines.map((l) => JSON.parse(l).message.id)).size);
 });
 test("built-in refusals survive an old settings file", async () => {
-  expect((await call("boot")).accounts.map((x: any) => x.badge)).toEqual(["C1", "C2", "CW", "CX", "AG", "OC"]);
+  expect((await call("boot")).accounts.map((x: any) => x.badge)).toEqual(["C1", "C2", "CW", "CX", "AG", "OC", "PI"]);
   const v = await call("verdict", { account: "claude-work", cwd: join(h.wb, "personal-site") });
   expect(v.refuse).toContain("may not be used");
   expect((await call("verdict", { account: "claude-work", cwd: join(home, "extra") })).refuse).toBeTruthy();

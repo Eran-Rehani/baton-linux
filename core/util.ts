@@ -1,9 +1,11 @@
 import { homedir, userInfo } from "node:os";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { dataDir, loginShellPath } from "./platform.ts";
+
 export const HOME = homedir();
-export const DATA = process.env.BATON_DATA || join(HOME, "Library/Application Support/Baton");
+export const DATA = dataDir();
 export const expand = (p: string) => (p === "~" ? HOME : p.startsWith("~/") ? join(HOME, p.slice(2)) : p);
 export const tilde = (p: string) => (p === HOME ? "~" : p.startsWith(HOME + "/") ? "~" + p.slice(HOME.length) : p);
 export const now = () => Date.now();
@@ -110,22 +112,7 @@ export async function run(
 let loginPath = process.env.PATH || "/usr/bin:/bin";
 /** Apps opened from Finder get a bare PATH. Ask the login shell once, as editors do. */
 export async function loadLoginPath() {
-  const base = [
-    "/opt/homebrew/bin",
-    "/opt/homebrew/sbin",
-    "/usr/local/bin",
-    join(HOME, ".local/bin"),
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/sbin",
-  ];
-  const r = await run(["/bin/zsh", "-ilc", "print -r -- __BATON__$PATH"], {
-    env: { HOME, USER: process.env.USER || "", SHELL: "/bin/zsh", TERM: "dumb", PATH: base.join(":") },
-    timeout: 6000,
-  });
-  const m = r.out.match(/__BATON__(.+)/);
-  const parts = [...(m ? m[1].trim().split(":") : []), ...base];
+  const parts = await loginShellPath(run);
   loginPath = [...new Set(parts.filter(Boolean))].join(":");
 }
 /**
@@ -135,7 +122,7 @@ export async function loadLoginPath() {
 export function agentEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
   const out: Record<string, string> = {};
   const drop =
-    /^(ANTHROPIC_|CLAUDE|OPENAI_|CODEX_|GEMINI_|GOOGLE_API|GOOGLE_GENAI|DEEPSEEK_|OPENROUTER_|MISTRAL_|XAI_|AI_GATEWAY|BATON_|npm_|BUN_|DYLD_)/;
+    /^(ANTHROPIC_|CLAUDE|OPENAI_|CODEX_|GEMINI_|GOOGLE_API|GOOGLE_GENAI|DEEPSEEK_|OPENROUTER_|MISTRAL_|XAI_|AZURE_OPENAI_|GROQ_|COHERE_|TOGETHER_|FIREWORKS_|HF_TOKEN|HUGGINGFACE_|PERPLEXITY_|DASHSCOPE_|AI_GATEWAY|BATON_|npm_|BUN_|DYLD_|LD_|BASH_FUNC_)/;
   for (const [k, v] of Object.entries(process.env)) if (v != null && !drop.test(k)) out[k] = v;
   out.PATH = loginPath;
   out.HOME = HOME;
@@ -152,6 +139,23 @@ export function which(bin: string): string | null {
   const b = expand(bin);
   if (b.startsWith("/")) return existsSync(b) ? b : null;
   for (const d of loginPath.split(":")) if (d && existsSync(join(d, b))) return join(d, b);
+  return null;
+}
+/** Resolve a Baton-owned native helper strictly from trusted install directories (never arbitrary PATH). */
+export function trustedHelper(name: string): string | null {
+  if (!/^[a-z0-9-]+$/.test(name)) return null;
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const candidates = [join(dirname(process.execPath), name), join(HOME, ".local/bin", name)];
+  for (const p of candidates) {
+    try {
+      const s = lstatSync(p);
+      if (!s.isFile() || s.isSymbolicLink()) continue;
+      if (uid !== null && s.uid !== uid) continue;
+      if ((s.mode & 0o022) !== 0) continue; // refuse group/world-writable binaries
+      if ((s.mode & 0o111) === 0) continue;
+      return p;
+    } catch {}
+  }
   return null;
 }
 /** How a link in an agent's text may be opened. Bundles, scripts and anything executable are only shown in Finder. */

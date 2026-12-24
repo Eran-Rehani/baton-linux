@@ -7,7 +7,14 @@ import { run } from "./util.ts";
 const CLI = () =>
   (process.env.BATON_TAILSCALE
     ? [process.env.BATON_TAILSCALE]
-    : ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+    : [
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/bin/tailscale",
+        "/snap/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+      ]
   ).find((p) => existsSync(p));
 const ts = async (args: string[], timeout = 8000) => {
   const bin = CLI();
@@ -27,7 +34,7 @@ export interface Tailnet {
   /** This Mac's name in the network. */ name: string;
   /** The network account this Mac belongs to. Compared, never shown or logged. */ login: string;
   /** Certificates are allowed for this network. */ https: boolean;
-  /** iPhones and iPads that belong to the network. */ phones: { name: string; online: boolean }[];
+  /** Phones and tablets that belong to the network. */ phones: { name: string; online: boolean }[];
 }
 export async function tailnet(): Promise<Tailnet> {
   const none = { installed: !!CLI(), running: false, name: "", login: "", https: false, phones: [] };
@@ -43,8 +50,8 @@ export async function tailnet(): Promise<Tailnet> {
     login: String(j.User?.[j.Self.UserID]?.LoginName || ""),
     https: Array.isArray(j.CertDomains) && j.CertDomains.length > 0,
     phones: Object.values<any>(j.Peer || {})
-      .filter((p) => /^(ios|ipados)$/i.test(p.OS))
-      .map((p) => ({ name: String(p.HostName || "iPhone"), online: !!p.Online })),
+      .filter((p) => /^(ios|ipados|android)$/i.test(p.OS))
+      .map((p) => ({ name: String(p.HostName || "Phone"), online: !!p.Online })),
   };
 }
 /** What the standard HTTPS port of this Mac shows to the network. */
