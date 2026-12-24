@@ -262,8 +262,30 @@ const JOBS: [string, string, string][] = [
   ["io.owner.agent-quota", "Antigravity quota poll", "Every 10 min"],
   ["io.github.muzzybear54.aiquotabar", "AI Quota Bar at login", "Menu-bar app"],
 ];
-const jobs: M = async () =>
-  (
+const LINUX_UNITS: [string, string, string][] = [
+  ["baton.service", "Baton coordinator", "systemd --user service"],
+  ["boot-update.timer", "Boot update check", "systemd --user timer"],
+];
+const jobs: M = async () => {
+  if (IS_LINUX) {
+    if (!existsSync("/usr/bin/systemctl")) return [];
+    const out: Monitor[] = [];
+    for (const [unit, label, detail] of LINUX_UNITS) {
+      const r = await run(["/usr/bin/systemctl", "--user", "is-active", unit], { timeout: 3000 });
+      const st = r.out.trim();
+      if (!st || st === "inactive" || r.code === 4) continue;
+      out.push({
+        id: "sd:" + unit,
+        group: "Background jobs",
+        label,
+        state: st === "active" ? "ok" : st === "failed" ? "bad" : "warn",
+        value: st,
+        detail,
+      });
+    }
+    return out;
+  }
+  return (
     await Promise.all(
       JOBS.map(async ([id, label, detail]): Promise<Monitor | null> => {
         const pl = join(HOME, "Library/LaunchAgents", id + ".plist");
@@ -283,6 +305,7 @@ const jobs: M = async () =>
       }),
     )
   ).filter(Boolean) as Monitor[];
+};
 const bar: M = async () => {
   if (!existsSync(quotaBarApp)) return null;
   const r = await run(["/usr/bin/pgrep", "-x", "AIQuotaBar"]);

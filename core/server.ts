@@ -7,6 +7,7 @@ import { door, openDoor } from "./connections/door.ts";
 import { watched } from "./machines/index.ts";
 import * as relay from "./relay.ts";
 import { blobs, mayShow } from "./tools.ts";
+import { sendDesktopNotification } from "./platform.ts";
 import { DATA, log, now, rid, run, writeJson } from "./util.ts";
 
 const TOKEN = process.env.BATON_TOKEN || rid(40);
@@ -80,21 +81,15 @@ export function asset(path: string, headers: Record<string, string> = {}): Respo
 export function serve() {
   let port = 0,
     lastClient = now();
-  // Baton can work on without its window; the Mac app is then not there to show notifications.
+  // Baton can work on without its window; show a native OS notification if no shell client is attached.
   hub.onEvent((e) => {
     if (e.t === "notify" && !e.seen && ![...clients].some((c) => c.kind === "shell") && !process.env.BATON_KEEP)
-      run([
-        "/usr/bin/osascript",
-        "-e",
-        "on run a",
-        "-e",
-        "display notification (item 2 of a) with title (item 1 of a) subtitle (item 3 of a)",
-        "-e",
-        "end run",
+      sendDesktopNotification(
         e.title,
         e.body || "Open Baton to see it",
-        e.kind === "needs" ? "needs you" : e.kind === "job" ? e.body : "finished",
-      ]);
+        e.kind === "needs" ? "needs you" : e.kind === "job" ? e.body || "" : "finished",
+        run,
+      ).catch(() => {});
   });
   hub.onEvent((e) => {
     for (const c of clients) {

@@ -361,6 +361,36 @@ async fn main() {
             println!("{}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Some("bar") => {
+            let as_json = args.iter().any(|a| a == "--json");
+            let dir = data_dir();
+            let db = dir.join("baton.db");
+            let core_raw = fs::read_to_string(dir.join("core.json")).unwrap_or_default();
+            let core: Value = serde_json::from_str(&core_raw).unwrap_or(Value::Null);
+            let pid = core.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+            let alive = pid > 0 && FsPath::new(&format!("/proc/{pid}")).exists();
+            let sum = open_ro(&db)
+                .map(|c| usage_summary(&c))
+                .unwrap_or_else(|| json!({ "total": 0, "byAccount": {} }));
+            let total = sum.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            let state = if alive { "ok" } else { "off" };
+            let text = if alive {
+                format!("Baton {total}")
+            } else {
+                "Baton off".to_string()
+            };
+            if as_json {
+                let tooltip = format!(
+                    "Baton ({})\n{} indexed sessions",
+                    if alive { format!("pid {pid}") } else { "stopped".into() },
+                    total
+                );
+                println!("{}", json!({ "text": text, "tooltip": tooltip, "class": state }));
+            } else {
+                println!("{text}");
+            }
+            return;
+        }
         Some("summary") => {
             let db = data_dir().join("baton.db");
             let out = open_ro(&db)

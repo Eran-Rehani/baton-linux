@@ -56,7 +56,7 @@ export function Connections() {
   return (
     <Page
       title="Connections"
-      info="Your accounts at other services, for all your agents. The logins stay in this Mac's keychain, and agents never see them. Baton asks you before anything is changed there."
+      info="Your accounts at other services, for all your agents. The logins stay in your system keyring, and agents never see them. Baton asks you before anything is changed there."
       acts={l.length > 0 && <Btn kind="quiet" icon="plus" title="Connect an account" onClick={() => (modal.value = { m: "connect" })} />}
     >
       {l.length ? (

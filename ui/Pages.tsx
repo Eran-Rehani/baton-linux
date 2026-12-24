@@ -621,7 +621,7 @@ export function Settings() {
           on={p.goOn}
           set={(v) => set({ goOn: v })}
         />
-        {disk.value && (
+        {disk.value && /Mac/i.test(navigator.platform) && (
           <div class="toggle">
             <span>
               <b>
@@ -684,7 +684,17 @@ export function Settings() {
       <Archived />
       <p class="quiet">
         Baton {version.value} ·{" "}
-        <button type="button" class="tl" onClick={() => act(rpc("reveal", { path: "~/Library/Application Support/Baton" }))}>
+        <button
+          type="button"
+          class="tl"
+          onClick={() =>
+            act(
+              rpc("reveal", {
+                path: /Mac/i.test(navigator.platform) ? "~/Library/Application Support/Baton" : "~/.local/share/baton",
+              }),
+            )
+          }
+        >
           Show data
         </button>
       </p>

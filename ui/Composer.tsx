@@ -534,7 +534,7 @@ export function Composer({ s }: { s: Session }) {
           <button
             type="button"
             class="go"
-            title={busy ? "Send now (⏎) or after this turn (⌥⏎)" : "Send (⏎)"}
+            title={busy ? "Send now (⏎) or after this turn (Alt+⏎ / ⌥⏎)" : "Send (⏎)"}
             disabled={!text.trim() && !images.length}
             onClick={(e) => send(e.altKey)}
           >

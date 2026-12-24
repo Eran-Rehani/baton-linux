@@ -63,7 +63,7 @@ export function redeem(code: string, name: string): { cookie: string; device: De
     name
       .replace(/[^\p{L}\p{N} .,'’()-]/gu, "")
       .trim()
-      .slice(0, 40) || "iPhone";
+      .slice(0, 40) || "Phone";
   db.query("INSERT INTO devices VALUES(?,?,?,?,?,?,NULL,0)").run(id, label, digest(secret), offer.scope, now(), now());
   offer = null;
   return { cookie: `${id}.${secret}`, device: device(id)! };

@@ -238,6 +238,30 @@ export function inhibitSleep(): { kill(): void } | null {
   return null;
 }
 
+/** Send a desktop notification when no native shell window is connected. */
+export async function sendDesktopNotification(title: string, body: string, subtitle: string, run: RunFn): Promise<void> {
+  if (IS_MAC) {
+    await run([
+      "/usr/bin/osascript",
+      "-e",
+      "on run a",
+      "-e",
+      "display notification (item 2 of a) with title (item 1 of a) subtitle (item 3 of a)",
+      "-e",
+      "end run",
+      title,
+      body || "Open Baton to see it",
+      subtitle,
+    ]);
+    return;
+  }
+  if (IS_LINUX && existsSync("/usr/bin/notify-send")) {
+    await run(["/usr/bin/notify-send", "-a", "Baton", `${title}${subtitle ? ` (${subtitle})` : ""}`, body || "Open Baton to see it"], {
+      timeout: 4000,
+    });
+  }
+}
+
 /** Determine whether the owner is actively at the desktop (idle < 180s and unlocked). */
 export async function userIdleState(
   run: RunFn,

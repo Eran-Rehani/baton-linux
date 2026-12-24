@@ -538,7 +538,7 @@ export function MachineView({ id }: { id: string }) {
           {m.state === "locked" ? (
             <Empty icon="lock" title="Waits for your login">
               {isPhone ? (
-                "Log in on the Mac."
+                "Log in on your computer."
               ) : (
                 <Btn onClick={() => act(rpc("machineLogin", { id }), "Type the password in Terminal")}>Log in</Btn>
               )}
