@@ -1470,8 +1470,11 @@ export const scanPi = () =>
     const a = accounts.find((x) => x.provider === "pi" && x.enabled);
     if (!a) return;
     let changed = false;
-    for (const m of await scanPiMetas()) {
+    const metas = await scanPiMetas();
+    const seenIds = new Set<string>();
+    for (const m of metas) {
       const uid = `${a.id}:${m.id}`;
+      seenIds.add(uid);
       const ch = upsertForeign(a, {
         id: m.id,
         cwd: m.cwd,
@@ -1486,7 +1489,7 @@ export const scanPi = () =>
         tools: m.tools,
         t: [m.tokIn, m.tokOut, m.tokCacheR, m.tokCacheW],
         cost: m.cost,
-        origin: "",
+        origin: "import", // imported JSONL rows must not implicitly grant folder trust
         path: m.path,
       });
       if (ch) {
@@ -1495,6 +1498,18 @@ export const scanPi = () =>
           fts.clear(uid);
           for (let i = 0; i < m.texts.length; i++) fts.add(uid, `pi_${i}`, i === 0 ? "user" : "assistant", m.updated, m.texts[i]!);
         })();
+      }
+    }
+    // Reconcile deleted Pi sessions (preserving live sessions) after a complete scan.
+    const existing = db.query("SELECT uid FROM sessions WHERE account=? AND origin='import'").all(a.id) as { uid: string }[];
+    for (const row of existing) {
+      if (!seenIds.has(row.uid) && !live.get(row.uid)?.driver) {
+        db.transaction(() => {
+          fts.clear(row.uid);
+          db.query("DELETE FROM sessions WHERE uid=?").run(row.uid);
+        })();
+        rows.delete(row.uid);
+        changed = true;
       }
     }
     if (changed) emit({ t: "sessions" });

@@ -8,6 +8,9 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 object NotificationHelper {
     const val CHANNEL_ID = "baton_alerts"
@@ -90,12 +93,25 @@ class ApprovalReceiver : BroadcastReceiver() {
         val notifId = intent.getIntExtra(NotificationHelper.EXTRA_NOTIF_ID, 0)
         val choice = if (intent.action == NotificationHelper.ACTION_APPROVE) "allow" else "deny"
 
-        val store = SecureStore(context)
-        if (store.isPaired()) {
-            val client = BatonClient(store)
-            client.connect()
-            client.answer(uid, askId, choice)
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val store = SecureStore(context.applicationContext)
+                val ok = BatonClient(store).answerOneShot(uid, askId, choice)
+                if (ok) {
+                    NotificationManagerCompat.from(context).cancel(notifId)
+                } else {
+                    NotificationHelper.show(
+                        context,
+                        uid,
+                        askId,
+                        "Baton: could not deliver $choice",
+                        "Tap to open and retry over Tailscale.",
+                    )
+                }
+            } finally {
+                pending.finish()
+            }
         }
-        NotificationManagerCompat.from(context).cancel(notifId)
     }
 }

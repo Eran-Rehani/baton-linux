@@ -1,9 +1,14 @@
 package io.github.eranrehani.baton
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,16 +20,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private lateinit var store: SecureStore
     private lateinit var client: BatonClient
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* optional permission; UI works either way */ }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         NotificationHelper.ensureChannel(this)
+        requestNotificationPermissionIfNeeded()
+
         store = SecureStore(this)
         client = BatonClient(store) { uid, askId, title, body ->
             NotificationHelper.show(this, uid, askId, title, body)
@@ -33,28 +46,80 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MaterialTheme(
-                colorScheme = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                colorScheme = if (Build.VERSION.SDK_INT >= 31) {
                     dynamicDarkColorScheme(LocalContext.current)
                 } else {
                     darkColorScheme()
                 },
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    BatonApp(client)
+                    BatonApp(
+                        client = client,
+                        onApproveWithGate = { uid, askId -> confirmAndApprove(uid, askId) },
+                    )
                 }
             }
         }
     }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun confirmAndApprove(uid: String, askId: String) {
+        val mgr = BiometricManager.from(this)
+        val canAuth = mgr.canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+        ) == BiometricManager.BIOMETRIC_SUCCESS
+        if (!canAuth) {
+            client.answer(uid, askId, "allow")
+            return
+        }
+        val executor = ContextCompat.getMainExecutor(this)
+        val prompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    client.answer(uid, askId, "allow")
+                }
+            },
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Approve agent action")
+            .setSubtitle("Confirm before allowing this command")
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+            )
+            .build()
+        prompt.authenticate(info)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::client.isInitialized) client.close()
+    }
 }
 
 @Composable
-private fun BatonApp(client: BatonClient) {
+private fun BatonApp(
+    client: BatonClient,
+    onApproveWithGate: (uid: String, askId: String) -> Unit,
+) {
     val conn by client.state.collectAsState()
     val sessions by client.sessions.collectAsState()
 
     when (conn) {
         is ConnectionState.Unpaired -> PairScreen(client)
-        else -> SessionsScreen(client, conn, sessions)
+        else -> SessionsScreen(client, conn, sessions, onApproveWithGate)
     }
 }
 
@@ -125,6 +190,7 @@ private fun SessionsScreen(
     client: BatonClient,
     conn: ConnectionState,
     sessions: List<SessionItem>,
+    onApproveWithGate: (uid: String, askId: String) -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -161,6 +227,7 @@ private fun SessionsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(sessions, key = { it.uid }) { s ->
+                    var replyText by remember(s.uid) { mutableStateOf("") }
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(
@@ -200,7 +267,7 @@ private fun SessionsScreen(
                                         }
                                         Spacer(Modifier.height(8.dp))
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Button(onClick = { client.answer(s.uid, ask.id, "allow") }) {
+                                            Button(onClick = { onApproveWithGate(s.uid, ask.id) }) {
                                                 Text("Allow")
                                             }
                                             OutlinedButton(onClick = { client.answer(s.uid, ask.id, "deny") }) {
@@ -208,6 +275,29 @@ private fun SessionsScreen(
                                             }
                                         }
                                     }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = replyText,
+                                    onValueChange = { replyText = it },
+                                    placeholder = { Text("Send message…") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                FilledTonalButton(
+                                    enabled = replyText.isNotBlank(),
+                                    onClick = {
+                                        client.sendMessage(s.uid, replyText)
+                                        replyText = ""
+                                    },
+                                ) {
+                                    Text("Send")
                                 }
                             }
                         }

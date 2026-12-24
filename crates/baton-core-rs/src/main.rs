@@ -301,6 +301,17 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     .unwrap_or_default();
                 json!({ "id": id, "r": hits })
             }
+            "systems" => {
+                let home = env::var("HOME").unwrap_or_else(|_| "/".into());
+                let out = std::process::Command::new("baton-sys")
+                    .args(["system-status", &home])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+                    .unwrap_or_else(|| json!([]));
+                json!({ "id": id, "r": out })
+            }
             _ => json!({ "id": id, "e": format!("Method '{method}' not yet migrated to baton-core-rs") }),
         };
         if socket.send(Message::Text(reply.to_string())).await.is_err() {

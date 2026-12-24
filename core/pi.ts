@@ -380,6 +380,8 @@ export class PiDriver implements Driver {
   private _busy = false;
   private closing = false;
   private pendingState: { id: string; resolve: (id: string) => void; reject: (e: Error) => void } | null = null;
+  private pendingRpc = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  private stderrBuf = "";
   private sink: Sink;
   private tr: Transcript;
   private opts: DriverOpts;
@@ -422,13 +424,30 @@ export class PiDriver implements Driver {
     this._alive = true;
 
     jsonLines(p.stdout as ReadableStream<Uint8Array>, (v) => this.handle(v)).catch((e) => log("pi stdout", e));
+    // Drain bounded stderr (<= 16 KB) so the child can never deadlock on a full pipe.
+    (async () => {
+      try {
+        const reader = (p.stderr as ReadableStream<Uint8Array>).getReader();
+        const dec = new TextDecoder();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && this.stderrBuf.length < 16_384) this.stderrBuf += dec.decode(value, { stream: true });
+        }
+      } catch {}
+    })();
     p.exited.then((code) => {
       this._alive = false;
+      const err = new Error(`pi exited (${code})${this.stderrBuf.trim() ? `: ${oneLine(this.stderrBuf, 200)}` : ""}`);
       if (this.pendingState) {
-        this.pendingState.reject(new Error(`pi exited before ready (${code})`));
+        this.pendingState.reject(err);
         this.pendingState = null;
       }
-      if (!this.closing) this.sink.exit(code === 0 ? null : `pi exited (${code})`);
+      for (const [k, pr] of this.pendingRpc) {
+        this.pendingRpc.delete(k);
+        pr.reject(err);
+      }
+      if (!this.closing) this.sink.exit(code === 0 ? null : err.message);
     });
     // Wait for correlated get_state so every new Pi session has a real nativeId before registration.
     const stateId = `s_${++this.reqId}`;
@@ -503,18 +522,29 @@ export class PiDriver implements Driver {
       this.sink.turnEnd({});
       return;
     }
+    if (v.type === "response" && typeof v.id === "string" && this.pendingRpc.has(v.id)) {
+      const pr = this.pendingRpc.get(v.id)!;
+      this.pendingRpc.delete(v.id);
+      if (v.success === false) pr.reject(new Error(String(v.error || "pi rpc error")));
+      else pr.resolve(v);
+      return;
+    }
     if (v.type === "response" && v.success === false && v.error) {
       this.sink.turnEnd({ error: String(v.error) });
     }
   }
-  async send(text: string, _images: Img[] | undefined, id: string): Promise<void> {
+  async send(text: string, images: Img[] | undefined, id: string): Promise<void> {
     if (!this._alive) throw new Error("pi process is not running");
-    this.sink.items(this.tr.upsert([{ k: "user", id, ts: Date.now(), text }]));
+    this.sink.items(this.tr.upsert([{ k: "user", id, ts: Date.now(), text, ...(images?.length ? { images } : {}) }]));
     this.sink.status("working");
+    const imgBlocks = (images || [])
+      .filter((img) => img.data)
+      .map((img) => ({ type: "image", mimeType: img.mime, data: img.data }));
     this.writeRpc({
       id: `p_${++this.reqId}`,
       type: "prompt",
       message: text,
+      ...(imgBlocks.length ? { images: imgBlocks } : {}),
       ...(this._busy ? { streamingBehavior: "steer" } : {}),
     });
   }
@@ -524,13 +554,32 @@ export class PiDriver implements Driver {
   async answer(_id: string, _a: Answer): Promise<void> {
     // Pi RPC runs without host-answered permission prompts by default.
   }
+  private callRpc(msg: Record<string, unknown>, timeoutMs = 8000): Promise<any> {
+    const id = `r_${++this.reqId}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingRpc.delete(id)) reject(new Error(`pi rpc ${String(msg.type)} timed out`));
+      }, timeoutMs);
+      this.pendingRpc.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      this.writeRpc({ ...msg, id });
+    });
+  }
   async configure(c: { model?: string; effort?: string }): Promise<boolean> {
     if (c.model) {
       const [provider, ...rest] = c.model.split("/");
       const modelId = rest.join("/");
-      if (modelId) this.writeRpc({ id: `m_${++this.reqId}`, type: "set_model", provider, modelId });
+      if (modelId) await this.callRpc({ type: "set_model", provider, modelId });
     }
-    if (c.effort) this.writeRpc({ id: `t_${++this.reqId}`, type: "set_thinking_level", level: c.effort });
+    if (c.effort) await this.callRpc({ type: "set_thinking_level", level: c.effort });
     return true;
   }
   async close(): Promise<void> {
