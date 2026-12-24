@@ -12,6 +12,8 @@ import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,28 +37,46 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        NotificationHelper.ensureChannel(this)
-        requestNotificationPermissionIfNeeded()
+        var initError: String? = null
+        runCatching { NotificationHelper.ensureChannel(this) }
+        runCatching { requestNotificationPermissionIfNeeded() }
 
-        store = SecureStore(this)
-        client = BatonClient(store) { uid, askId, title, body ->
-            NotificationHelper.show(this, uid, askId, title, body)
+        try {
+            store = SecureStore(this)
+            client = BatonClient(store) { uid, askId, title, body ->
+                NotificationHelper.show(this, uid, askId, title, body)
+            }
+            if (store.isPaired()) client.connect()
+        } catch (t: Throwable) {
+            initError = "${t::class.java.simpleName}: ${t.message ?: "(no message)"}\n${t.stackTraceToString().take(1500)}"
         }
-        if (store.isPaired()) client.connect()
 
         setContent {
             MaterialTheme(
                 colorScheme = if (Build.VERSION.SDK_INT >= 31) {
-                    dynamicDarkColorScheme(LocalContext.current)
+                    runCatching { dynamicDarkColorScheme(LocalContext.current) }.getOrElse { darkColorScheme() }
                 } else {
                     darkColorScheme()
                 },
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    BatonApp(
-                        client = client,
-                        onApproveWithGate = { uid, askId -> confirmAndApprove(uid, askId) },
-                    )
+                    if (initError != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(20.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            Text("Baton startup error", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.error)
+                            Spacer(Modifier.height(12.dp))
+                            Text(initError!!, style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else {
+                        BatonApp(
+                            client = client,
+                            onApproveWithGate = { uid, askId -> confirmAndApprove(uid, askId) },
+                        )
+                    }
                 }
             }
         }
