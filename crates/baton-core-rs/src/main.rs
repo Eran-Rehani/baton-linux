@@ -26,6 +26,8 @@ mod gateway;
 #[allow(dead_code)]
 mod git;
 #[allow(dead_code)]
+mod hub;
+#[allow(dead_code)]
 mod insights;
 #[allow(dead_code)]
 mod machines;
