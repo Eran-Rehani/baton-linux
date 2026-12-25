@@ -736,14 +736,75 @@ fn parse_monitors(raw: &[u8]) -> Option<Value> {
     Some(monitors)
 }
 
+#[cfg(test)]
 fn bar(pid: Option<u32>, total: i64) -> Value {
-    let (text, state, status) = match pid {
-        Some(pid) => (format!("Baton {total}"), "ok", format!("pid {pid}")),
-        None => ("Baton off".into(), "off", "stopped".into()),
+    bar_with_quotas(pid, total, &[])
+}
+
+fn latest_quotas(conn: &Connection) -> Vec<(String, String, f64)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT q.account, q.window, q.used
+         FROM quota_samples q
+         JOIN (
+           SELECT account, window, MAX(at) AS max_at
+           FROM quota_samples
+           GROUP BY account, window
+         ) latest
+         ON q.account = latest.account AND q.window = latest.window AND q.at = latest.max_at
+         ORDER BY q.account, q.window",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+fn bar_with_quotas(pid: Option<u32>, total: i64, quotas: &[(String, String, f64)]) -> Value {
+    let status = match pid {
+        Some(p) => format!("pid {p}"),
+        None => "stopped".into(),
+    };
+    let mut tooltip = format!("Baton ({status})\n{total} indexed sessions");
+    let mut worst = 0.0_f64;
+    let mut per_account: Vec<(String, f64)> = Vec::new();
+    for (account, window, used) in quotas {
+        let pct = used.clamp(0.0, 100.0);
+        if pct > worst {
+            worst = pct;
+        }
+        tooltip.push_str(&format!("\n{account} ({window}): {:.0}%", pct));
+        if let Some(entry) = per_account.iter_mut().find(|(a, _)| a == account) {
+            if pct > entry.1 {
+                entry.1 = pct;
+            }
+        } else {
+            per_account.push((account.clone(), pct));
+        }
+    }
+    let (text, class) = match pid {
+        None => ("Baton off".into(), "off"),
+        Some(_) if per_account.is_empty() => (format!("Baton {total}"), "ok"),
+        Some(_) => {
+            let parts: Vec<String> = per_account
+                .iter()
+                .map(|(a, pct)| format!("{a} {:.0}%", pct))
+                .collect();
+            let cls = if worst >= 90.0 {
+                "bad"
+            } else if worst >= 75.0 {
+                "warn"
+            } else {
+                "ok"
+            };
+            (format!("Baton · {}", parts.join(" · ")), cls)
+        }
     };
     json!({
-        "text": text, "class": state,
-        "tooltip": format!("Baton ({status})\n{total} indexed sessions")
+        "text": text,
+        "class": class,
+        "tooltip": tooltip,
     })
 }
 
@@ -823,6 +884,7 @@ async fn main() -> std::io::Result<()> {
         }
         Some("bar") => {
             let as_json = args.iter().any(|a| a == "--json");
+            let as_i3 = args.iter().any(|a| a == "--i3");
             let dir = data_dir();
             let db = dir.join("baton.db");
             // Invalid or stale metadata means the core is offline.
@@ -831,12 +893,30 @@ async fn main() -> std::io::Result<()> {
                 .and_then(|core| core.get("pid")?.as_u64())
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|p| *p > 0 && FsPath::new(&format!("/proc/{p}")).is_dir());
-            let sum = open_ro(&db)
-                .map(|c| usage_summary(&c))
-                .unwrap_or_else(|| json!({ "total": 0, "byAccount": {} }));
-            let total = sum.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-            let output = bar(pid, total);
-            if as_json {
+            let (total, quotas) = open_ro(&db)
+                .map(|c| {
+                    let sum = usage_summary(&c);
+                    let total = sum.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let quotas = latest_quotas(&c);
+                    (total, quotas)
+                })
+                .unwrap_or((0, Vec::new()));
+            let output = bar_with_quotas(pid, total, &quotas);
+            if as_i3 {
+                let color = match output["class"].as_str() {
+                    Some("bad") => "#f38ba8",
+                    Some("warn") => "#f9e2af",
+                    Some("ok") => "#a6e3a1",
+                    _ => "#6c7086",
+                };
+                println!(
+                    "{}",
+                    json!({
+                        "full_text": output["text"].as_str().unwrap_or("Baton off"),
+                        "color": color,
+                    })
+                );
+            } else if as_json {
                 println!("{output}");
             } else {
                 println!("{}", output["text"].as_str().unwrap_or("Baton off"));
@@ -1251,6 +1331,18 @@ mod tests {
         assert_eq!(bar(Some(42), 0), json!({
             "text": "Baton 0", "class": "ok", "tooltip": "Baton (pid 42)\n0 indexed sessions"
         }));
+        let q = vec![
+            ("claude-1".to_string(), "5h".to_string(), 42.0),
+            ("claude-1".to_string(), "week".to_string(), 78.0),
+            ("codex".to_string(), "5h".to_string(), 15.0),
+        ];
+        let warn = bar_with_quotas(Some(9), 12, &q);
+        assert_eq!(warn["class"], "warn");
+        assert_eq!(warn["text"], "Baton · claude-1 78% · codex 15%");
+        assert!(warn["tooltip"].as_str().unwrap().contains("claude-1 (week): 78%"));
+
+        let q_bad = vec![("codex".to_string(), "5h".to_string(), 95.0)];
+        assert_eq!(bar_with_quotas(Some(9), 12, &q_bad)["class"], "bad");
     }
 
     #[test]
