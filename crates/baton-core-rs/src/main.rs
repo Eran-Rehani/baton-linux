@@ -15,6 +15,8 @@ mod codex;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
+mod connections;
+#[allow(dead_code)]
 mod db;
 #[allow(dead_code)]
 mod devices;
