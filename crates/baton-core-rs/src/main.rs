@@ -25,6 +25,8 @@ mod db;
 #[allow(dead_code)]
 mod devices;
 #[allow(dead_code)]
+mod drivers;
+#[allow(dead_code)]
 #[path = "env.rs"]
 mod baton_env;
 #[allow(dead_code)]
@@ -687,6 +689,108 @@ impl Drop for CoreJsonGuard {
         .fallback(get(handle_asset))
         .with_state(state);
     println!("ready {bound_port}");
+
+    // Optional loopback-only MCP door listener (BATON_MCP_PORT).
+    if let Some(mcp_port) = env::var("BATON_MCP_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        let pass_store = Arc::new(mcp_door::PassStore::new(mcp_port));
+        let mcp_app = Router::new().route(
+            "/mcp",
+            axum::routing::post({
+                let store = Arc::clone(&pass_store);
+                move |headers: HeaderMap, body: String| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok());
+                        if store.validate(auth).is_none() {
+                            return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+                        }
+                        let req: Value = match serde_json::from_str(&body) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response();
+                            }
+                        };
+                        let meta = mcp_door::RequestMeta {
+                            protocol_version: headers
+                                .get("mcp-protocol-version")
+                                .and_then(|v| v.to_str().ok()),
+                            mcp_method: headers
+                                .get("mcp-method")
+                                .and_then(|v| v.to_str().ok()),
+                            mcp_name: headers
+                                .get("mcp-name")
+                                .and_then(|v| v.to_str().ok()),
+                        };
+                        match mcp_door::dispatch_rpc(&req, meta, &[], env!("CARGO_PKG_VERSION")) {
+                            mcp_door::DispatchOutcome::Accepted => {
+                                StatusCode::ACCEPTED.into_response()
+                            }
+                            mcp_door::DispatchOutcome::Json { status, body } => (
+                                StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+                                [(header::CONTENT_TYPE, "application/json")],
+                                body.to_string(),
+                            )
+                                .into_response(),
+                            mcp_door::DispatchOutcome::ToolCallStream { id, .. } => (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                json!({"jsonrpc":"2.0","id":id,"result":{"content":[]}}).to_string(),
+                            )
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        if let Ok(mcp_listener) = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], mcp_port))).await {
+            tokio::spawn(async move {
+                let _ = axum::serve(mcp_listener, mcp_app).await;
+            });
+        }
+    }
+
+    // Optional Tailscale Serve phone gateway listener (BATON_GATE_PORT).
+    if let Some(gate_port) = env::var("BATON_GATE_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        let gate_state = Arc::new(gateway::GatewayState::new(gateway::GatewayConfig {
+            wanted: env::var("BATON_GATE_WANTED").ok().as_deref() == Some("1"),
+            port: gate_port,
+            net: gateway::NetIdentity {
+                name: env::var("BATON_GATE_HOST").unwrap_or_default(),
+                login: env::var("BATON_GATE_LOGIN").unwrap_or_default(),
+            },
+        }));
+        let gate_app = Router::new().fallback({
+            let gs = Arc::clone(&gate_state);
+            move |headers: HeaderMap, uri: axum::http::Uri| {
+                let gs = Arc::clone(&gs);
+                async move {
+                    if let Some(resp) = gs.refuse(&headers, &uri) {
+                        return resp;
+                    }
+                    if gateway::GatewayState::cookie_of(&headers).is_none() {
+                        return (StatusCode::UNAUTHORIZED, "Pairing required").into_response();
+                    }
+                    (StatusCode::OK, "Baton phone gateway").into_response()
+                }
+            }
+        });
+        if let Ok(gate_listener) = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], gate_port))).await {
+            tokio::spawn(async move {
+                let _ = axum::serve(gate_listener, gate_app).await;
+            });
+        }
+    }
+
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

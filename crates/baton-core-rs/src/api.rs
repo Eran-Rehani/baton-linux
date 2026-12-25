@@ -162,25 +162,29 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "projectRemove",
     "reveal",
     "openPath",
+    "machines",
+    "machineAdd",
+    "machineRemove",
+    "tty",
+    "terminal",
+    "caps",
+    "result",
+    "brief",
+    "exportMd",
+    "quotabar",
+    "quit",
 ];
 
 pub const UNSUPPORTED_METHODS: &[&str] = &[
     "start",
     "branch",
     "takeover",
-    "tty",
-    "terminal",
-    "result",
-    "brief",
     "handoff",
     "crosscheck",
     "sendBack",
     "ensemble",
     "synthesize",
-    "exportMd",
     "fireTrigger",
-    "caps",
-    "machines",
     "machineJob",
     "machineLog",
     "machineWatch",
@@ -190,10 +194,6 @@ pub const UNSUPPORTED_METHODS: &[&str] = &[
     "machineFetch",
     "machineScreen",
     "machineLogin",
-    "machineAdd",
-    "machineRemove",
-    "quotabar",
-    "quit",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -795,6 +795,194 @@ pub async fn dispatch(
                 .spawn()
                 .map_err(|e| ApiError::Internal(format!("xdg-open failed: {e}")))?;
             Ok(Value::Null)
+        }
+        "machines" => {
+            let list = db::kv_get(ctx.db, "machines")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| json!([]));
+            Ok(list)
+        }
+        "machineAdd" => {
+            let alias = string(&params, "alias").trim();
+            if alias.is_empty() {
+                return Err(ApiError::Invalid("Missing machine alias".into()));
+            }
+            let mut list: Vec<Value> = db::kv_get(ctx.db, "machines")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            if !list.iter().any(|m| m.get("alias").and_then(Value::as_str) == Some(alias)) {
+                list.push(json!({
+                    "alias": alias,
+                    "label": optional_string(&params, "label").unwrap_or(alias),
+                    "kind": optional_string(&params, "kind").unwrap_or("linux"),
+                }));
+                db::kv_set(ctx.db, "machines", &json!(list))?;
+            }
+            Ok(json!(list))
+        }
+        "machineRemove" => {
+            let alias = string(&params, "alias");
+            let mut list: Vec<Value> = db::kv_get(ctx.db, "machines")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            list.retain(|m| m.get("alias").and_then(Value::as_str) != Some(alias));
+            db::kv_set(ctx.db, "machines", &json!(list))?;
+            Ok(json!(list))
+        }
+        "tty" => Ok(json!({"terms": ctx.pty.count()})),
+        "terminal" => {
+            let raw = optional_string(&params, "cwd").unwrap_or("");
+            let cwd = if raw.is_empty() {
+                ctx.home.to_path_buf()
+            } else {
+                safe_home_path(ctx.home, raw)?
+            };
+            let term = std::env::var("TERMINAL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ["kitty", "alacritty", "foot", "x-terminal-emulator", "xterm"]
+                        .into_iter()
+                        .find(|b| baton_env::which(b, None).is_some())
+                        .map(str::to_string)
+                })
+                .ok_or_else(|| ApiError::Internal("No terminal emulator found".into()))?;
+            Command::new(&term)
+                .current_dir(&cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| ApiError::Internal(format!("Failed to launch {term}: {e}")))?;
+            Ok(json!({"terminal": term}))
+        }
+        "caps" => {
+            let caps: Vec<Value> = ctx
+                .accounts
+                .iter()
+                .map(|a| {
+                    json!({
+                        "id": a.id,
+                        "provider": a.provider,
+                        "enabled": a.enabled,
+                        "bin": a.bin,
+                    })
+                })
+                .collect();
+            Ok(json!(caps))
+        }
+        "result" => {
+            let session = uid();
+            let opened = ctx
+                .hub
+                .open(session, true)
+                .await
+                .map_err(ApiError::from)?;
+            let last_text = opened
+                .get("items")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().rev().find_map(|item| {
+                        let k = item.get("k").and_then(Value::as_str);
+                        if matches!(k, Some("text" | "assistant")) {
+                            item.get("text").and_then(Value::as_str).map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            Ok(json!({"uid": session, "text": last_text}))
+        }
+        "brief" => {
+            let session = uid();
+            let opened = ctx
+                .hub
+                .open(session, true)
+                .await
+                .map_err(ApiError::from)?;
+            let title = opened
+                .pointer("/session/title")
+                .and_then(Value::as_str)
+                .unwrap_or(session);
+            let mut body = format!("# Brief: {title}\n");
+            if let Some(items) = opened.get("items").and_then(Value::as_array) {
+                for item in items.iter().rev().take(6).rev() {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        let role = item.get("k").and_then(Value::as_str).unwrap_or("note");
+                        body.push_str(&format!("\n**{role}:** {t}\n"));
+                    }
+                }
+            }
+            if boolean(&params, "crosses") {
+                body = relay::strip_record(&body);
+            }
+            Ok(json!({"uid": session, "text": body}))
+        }
+        "exportMd" => {
+            let session = uid();
+            let opened = ctx
+                .hub
+                .open(session, true)
+                .await
+                .map_err(ApiError::from)?;
+            let title = opened
+                .pointer("/session/title")
+                .and_then(Value::as_str)
+                .unwrap_or(session);
+            let safe: String = title
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .take(80)
+                .collect();
+            let downloads = ctx.home.join("Downloads");
+            std::fs::create_dir_all(&downloads)
+                .map_err(|e| ApiError::Internal(format!("mkdir Downloads: {e}")))?;
+            let path = downloads.join(format!("{}.md", safe.trim_matches('-')));
+            let mut md = format!("# {title}\n");
+            if let Some(items) = opened.get("items").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        let role = item.get("k").and_then(Value::as_str).unwrap_or("note");
+                        md.push_str(&format!("\n## {role}\n\n{t}\n"));
+                    }
+                }
+            }
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| ApiError::Internal(format!("export open: {e}")))?;
+            f.write_all(md.as_bytes())
+                .map_err(|e| ApiError::Internal(format!("export write: {e}")))?;
+            Ok(json!({"path": path}))
+        }
+        "quotabar" => Ok(json!({
+            "available": false,
+            "runtime": "rust",
+            "note": "Use `baton-core-rs bar --json` for Waybar/i3bar",
+        })),
+        "quit" => {
+            let stay = boolean(&params, "stay");
+            if !stay {
+                let _ = ctx.hub.shutdown().await;
+            }
+            Ok(json!({"ok": true, "stay": stay}))
         }
         _ => Err(ApiError::unsupported(method)),
     }
