@@ -9,6 +9,8 @@ mod api;
 #[allow(dead_code)]
 mod away;
 #[allow(dead_code)]
+mod calls;
+#[allow(dead_code)]
 mod claude_driver;
 #[allow(dead_code)]
 mod claude_parse;
@@ -93,53 +95,39 @@ use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, Mutex};
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+struct ApiRuntime {
+    db: Connection,
+    accounts: Vec<config::Account>,
+    prefs: config::Prefs,
+    accounts_path: PathBuf,
+    prefs_path: PathBuf,
+    quota: quota::QuotaStore,
+    pty: pty::PtyManager,
+    home: PathBuf,
+    run_id: String,
+    version: String,
+}
 
 #[derive(Clone)]
 struct AppState {
     token: String,
     ui_dir: PathBuf,
-    db_path: PathBuf,
     port: u16,
+    hub: hub::Hub,
+    api: Arc<Mutex<ApiRuntime>>,
 }
 
 fn eq_ct(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
-fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for part in raw.split(';') {
-        if let Some(val) = part.trim().strip_prefix("baton=") {
-            return Some(val.to_string());
-        }
-    }
-    None
-}
-
 fn authorized(state: &AppState, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
-    let host_ok = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(|h| h == format!("127.0.0.1:{}", state.port))
-        .unwrap_or(false);
-    if !host_ok {
-        return false;
-    }
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        if origin.as_bytes() != format!("http://127.0.0.1:{}", state.port).as_bytes() {
-            return false;
-        }
-    }
-    let given = query
-        .get("t")
-        .map(String::as_str)
-        .or_else(|| headers.get("x-baton-token").and_then(|v| v.to_str().ok()))
-        .map(String::from)
-        .or_else(|| extract_cookie_token(headers))
-        .unwrap_or_default();
-    !given.is_empty() && eq_ct(&given, &state.token)
+    let auth = server::ServerState::new(&state.token, &state.ui_dir, state.port);
+    server::authorized(&auth, headers, query)
 }
 
 fn mime_for(path: &FsPath) -> &'static str {
@@ -336,61 +324,120 @@ async fn handle_ws(
     Query(query): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !authorized(&state, &headers, &query) {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    let auth = Arc::new(server::ServerState::new(
+        state.token.clone(),
+        state.ui_dir.clone(),
+        state.port,
+    ));
+    server::ws_upgrade(auth, &headers, &query, ws, move |socket, _| async move {
+        handle_socket(socket, state).await;
+    })
+}
+
+fn should_send_event(client: &api::ApiClient, event: &Value) -> bool {
+    if client.kind == api::ClientKind::Phone {
+        return false;
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    let kind = event.get("t").and_then(Value::as_str).unwrap_or_default();
+    if kind == "notify" && event.get("seen").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if matches!(kind, "items" | "drop")
+        && !event
+            .get("uid")
+            .and_then(Value::as_str)
+            .is_some_and(|uid| client.subscriptions.contains(uid))
+    {
+        return false;
+    }
+    client.kind != api::ClientKind::Shell || matches!(kind, "notify" | "badge" | "prefs")
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
-    while let Some(Ok(msg)) = socket.recv().await {
-        let Message::Text(txt) = msg else {
-            continue;
-        };
-        let Ok(req) = serde_json::from_str::<Value>(&txt) else {
-            continue;
-        };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("m").and_then(|v| v.as_str()).unwrap_or("");
-        let params = req.get("p").cloned().unwrap_or_else(|| json!({}));
-        let reply = match method {
-            "hello" => json!({ "id": id, "r": { "version": env!("CARGO_PKG_VERSION"), "runtime": "rust" } }),
-            "status" => json!({ "id": id, "r": { "working": [], "armed": 0, "timers": 0, "watches": 0, "terms": 0, "phones": false } }),
-            "boot" => {
-                let (sessions, summary) = match open_ro(&state.db_path) {
-                    Some(conn) => (list_sessions(&conn, 500), usage_summary(&conn)),
-                    None => (Vec::new(), json!({ "total": 0, "byAccount": {} })),
+    let mut events = state.hub.subscribe();
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Value>();
+    let client_id = baton_env::rid(16);
+    let mut client = api::ApiClient::new(client_id, move |value| {
+        let _ = direct_tx.send(value);
+    });
+
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                let Some(Ok(Message::Text(text))) = incoming else { break; };
+                let Ok(request) = serde_json::from_str::<Value>(&text) else { continue; };
+                let Some(method) = request.get("m").and_then(Value::as_str) else { continue; };
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let params = request.get("p").filter(|p| p.is_object()).cloned().unwrap_or_else(|| json!({}));
+                let result = {
+                    let mut runtime = state.api.lock().await;
+                    let ApiRuntime {
+                        db,
+                        accounts,
+                        prefs,
+                        accounts_path,
+                        prefs_path,
+                        quota,
+                        pty,
+                        home,
+                        run_id,
+                        version,
+                    } = &mut *runtime;
+                    let mut context = api::ApiContext {
+                        hub: &state.hub,
+                        db,
+                        accounts,
+                        prefs,
+                        accounts_path,
+                        prefs_path,
+                        quota,
+                        pty,
+                        home,
+                        run_id,
+                        version,
+                    };
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(api::dispatch(&mut context, method, params, &mut client))
+                    })
                 };
-                let home = env::var("HOME").unwrap_or_default();
-                json!({
-                    "id": id,
-                    "r": {
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "runtime": "rust",
-                        "home": home,
-                        "sessions": sessions,
-                        "summary": summary,
-                        "indexing": false,
+                if !id.is_null() && id != false && id != 0 && id != "" {
+                    let reply = match result {
+                        Ok(value) => json!({"id": id, "r": value}),
+                        Err(error) => json!({"id": id, "e": error.to_string()}),
+                    };
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        break;
                     }
-                })
+                }
             }
-            "search" => {
-                let q = params.get("q").and_then(|v| v.as_str()).unwrap_or("");
-                let hits = open_ro(&state.db_path)
-                    .map(|c| search_fts(&c, q, 50))
-                    .unwrap_or_default();
-                json!({ "id": id, "r": hits })
+            event = events.recv() => {
+                match event {
+                    Ok(event) if should_send_event(&client, &event) => {
+                        if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
-            "systems" => {
-                let out = systems().await.unwrap_or_else(|| json!([]));
-                json!({ "id": id, "r": out })
+            direct = direct_rx.recv() => {
+                let Some(event) = direct else { break; };
+                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                    break;
+                }
             }
-            _ => json!({ "id": id, "e": format!("Method '{method}' not yet migrated to baton-core-rs") }),
-        };
-        if socket.send(Message::Text(reply.to_string())).await.is_err() {
-            break;
         }
     }
+
+    for uid in client.subscriptions.drain() {
+        state.hub.watching(&uid, -1);
+    }
+    for term in client.terms.drain() {
+        state.api.lock().await.pty.close(&term);
+    }
+    state.hub.set_presence(&client.id, None, false, None);
 }
 
 fn trusted_sys(sibling: &FsPath, home: &FsPath) -> Option<PathBuf> {
@@ -478,6 +525,40 @@ fn find_ui_dir() -> PathBuf {
     PathBuf::from("dist/ui")
 }
 
+fn initialize_api() -> std::io::Result<(hub::Hub, ApiRuntime)> {
+    let db_path = db::default_db_path();
+    let data_dir = db_path.parent().unwrap_or_else(|| FsPath::new("."));
+    let db = db::open_default().map_err(|error| std::io::Error::other(error.to_string()))?;
+    let accounts_path = data_dir.join("accounts.json");
+    let prefs_path = data_dir.join("prefs.json");
+    let accounts = config::load_accounts(&accounts_path, None);
+    let prefs = config::load_prefs(&prefs_path);
+    let home = baton_env::home_dir();
+    let hub_db = db::open_db(&db_path).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let hub = hub::Hub::from_connection(hub_db, accounts.clone(), prefs.clone())
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let quota_db =
+        db::open_db(&db_path).map_err(|error| std::io::Error::other(error.to_string()))?;
+    let quota = quota::QuotaStore::with_home(quota_db, accounts.clone(), prefs.clone(), &home);
+    hub.set_boot_component(
+        "quotas",
+        serde_json::to_value(quota.quotas()).unwrap_or_else(|_| json!([])),
+    );
+    let runtime = ApiRuntime {
+        db,
+        accounts,
+        prefs,
+        accounts_path,
+        prefs_path,
+        quota,
+        pty: pty::PtyManager::new(),
+        home,
+        run_id: baton_env::rid(16),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    Ok((hub, runtime))
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -540,11 +621,13 @@ async fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
         .await?;
     let bound_port = listener.local_addr()?.port();
+    let (hub, runtime) = initialize_api()?;
     let state = Arc::new(AppState {
         token,
         ui_dir: find_ui_dir(),
-        db_path: data_dir().join("baton.db"),
         port: bound_port,
+        hub,
+        api: Arc::new(Mutex::new(runtime)),
     });
     let app = Router::new()
         .route("/ws", get(handle_ws))

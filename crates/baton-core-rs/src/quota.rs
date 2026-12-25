@@ -863,7 +863,7 @@ pub struct QuotaStore {
     seen: std::collections::HashMap<PathBuf, u128>,
     now_override: Option<i64>,
     default_models: std::collections::HashMap<String, String>,
-    listener: Option<Box<dyn Fn(&[Quota])>>,
+    listener: Option<Box<dyn Fn(&[Quota]) + Send>>,
 }
 
 impl QuotaStore {
@@ -946,7 +946,7 @@ impl QuotaStore {
 
     pub fn set_listener<F>(&mut self, f: F)
     where
-        F: Fn(&[Quota]) + 'static,
+        F: Fn(&[Quota]) + Send + 'static,
     {
         self.listener = Some(Box::new(f));
     }
