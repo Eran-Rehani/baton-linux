@@ -58,17 +58,16 @@ fn core_bin() -> PathBuf {
         .ok()
         .and_then(|exe| exe.parent().map(PathBuf::from));
 
-    for name in ["baton-core-rs", "baton-core"] {
-        let sibling = sibling_bin.as_ref().map(|dir| dir.join(name));
-        let installed = home_bin.join(name);
-        for candidate in sibling.into_iter().chain(std::iter::once(installed)) {
-            if candidate.exists() {
-                return candidate;
-            }
+    let name = "baton-core-rs";
+    let sibling = sibling_bin.as_ref().map(|dir| dir.join(name));
+    let installed = home_bin.join(name);
+    for candidate in sibling.into_iter().chain(std::iter::once(installed)) {
+        if candidate.exists() {
+            return candidate;
         }
     }
 
-    home_bin.join("baton-core-rs")
+    home_bin.join(name)
 }
 
 fn ensure_core_url() -> Result<String, String> {
@@ -78,7 +77,7 @@ fn ensure_core_url() -> Result<String, String> {
     let bin = core_bin();
     if !bin.exists() {
         return Err(format!(
-            "neither baton-core-rs nor baton-core was found (checked beside the shell and in ~/.local/bin; last checked {})",
+            "baton-core-rs was not found (checked beside the shell and in ~/.local/bin; last checked {})",
             bin.display()
         ));
     }

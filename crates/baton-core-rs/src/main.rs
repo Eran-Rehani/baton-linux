@@ -335,7 +335,7 @@ async fn handle_ws(
         state.port,
     ));
     server::ws_upgrade(auth, &headers, &query, ws, move |socket, _| async move {
-        handle_socket(socket, state).await;
+        handle_socket(socket, state, api::ClientKind::Ui, false, None).await;
     })
 }
 
@@ -358,13 +358,22 @@ fn should_send_event(client: &api::ApiClient, event: &Value) -> bool {
     client.kind != api::ClientKind::Shell || matches!(kind, "notify" | "badge" | "prefs")
 }
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    kind: api::ClientKind,
+    view_only: bool,
+    device_id: Option<String>,
+) {
     let mut events = state.hub.subscribe();
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Value>();
     let client_id = baton_env::rid(16);
     let mut client = api::ApiClient::new(client_id, move |value| {
         let _ = direct_tx.send(value);
     });
+    client.kind = kind;
+    client.view_only = view_only;
+    client.device_id = device_id;
 
     loop {
         tokio::select! {
@@ -374,8 +383,18 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 let Some(method) = request.get("m").and_then(Value::as_str) else { continue; };
                 let id = request.get("id").cloned().unwrap_or(Value::Null);
                 let params = request.get("p").filter(|p| p.is_object()).cloned().unwrap_or_else(|| json!({}));
-                let result = {
+                let result = if client.kind == api::ClientKind::Phone && !remote::is_allowed(method) {
+                    Err(api::ApiError::Invalid(format!("Method '{method}' is not allowed from phone")))
+                } else {
                     let mut runtime = state.api.lock().await;
+                    if let (api::ClientKind::Phone, Some(dev_id)) = (client.kind, client.device_id.as_deref()) {
+                        let target = params
+                            .get("uid")
+                            .or_else(|| params.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        devices::record(&runtime.db, dev_id, method, target);
+                    }
                     let ApiRuntime {
                         db,
                         accounts,
@@ -445,17 +464,155 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     state.hub.set_presence(&client.id, None, false, None);
 }
 
-fn trusted_sys(sibling: &FsPath, home: &FsPath) -> Option<PathBuf> {
+fn trusted_helper(name: &str, sibling: &FsPath, home: &FsPath) -> Option<PathBuf> {
     // Same install locations and file checks as core/util.ts trustedHelper.
     // SAFETY: geteuid has no preconditions and takes no pointers.
     let uid = unsafe { libc::geteuid() };
-    [sibling.join("baton-sys"), home.join(".local/bin/baton-sys")]
+    [sibling.join(name), home.join(".local/bin").join(name)]
         .into_iter()
         .find(|path| {
             path.is_absolute() && path.symlink_metadata().is_ok_and(|m| {
                 m.is_file() && m.uid() == uid && m.mode() & 0o022 == 0 && m.mode() & 0o100 != 0
             })
         })
+}
+
+fn trusted_sys(sibling: &FsPath, home: &FsPath) -> Option<PathBuf> {
+    trusted_helper("baton-sys", sibling, home)
+}
+
+fn spawn_background_indexer(hub: hub::Hub, db_path: PathBuf) {
+    if env::var("BATON_NO_INDEX").ok().as_deref() == Some("1") {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut last_oc_stamp: i64 = 0;
+        let mut initial_delay = true;
+        loop {
+            if initial_delay {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                initial_delay = false;
+            } else {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            let db_path_clone = db_path.clone();
+            let (changed, next_stamp) = tokio::task::spawn_blocking(move || {
+                let mut changed = 0usize;
+                let Ok(conn) = db::open_db(&db_path_clone) else {
+                    return (0usize, last_oc_stamp);
+                };
+                if let (Ok(exe), Some(home)) = (env::current_exe(), env::var_os("HOME").map(PathBuf::from)) {
+                    if let (Some(sibling), true) = (exe.parent(), home.is_absolute()) {
+                        if let Some(indexer) = trusted_helper("baton-index", sibling, &home) {
+                            for sub in ["scan-pi", "scan-claude"] {
+                                let Ok(out) = std::process::Command::new(&indexer)
+                                    .env_clear()
+                                    .env("HOME", &home)
+                                    .arg(sub)
+                                    .stdin(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .output()
+                                else {
+                                    continue;
+                                };
+                                if !out.status.success() {
+                                    continue;
+                                }
+                                let text = String::from_utf8_lossy(&out.stdout);
+                                for line in text.lines() {
+                                    let Ok(row) = serde_json::from_str::<Value>(line) else {
+                                        continue;
+                                    };
+                                    let Some(id) = row.get("id").and_then(Value::as_str) else {
+                                        continue;
+                                    };
+                                    let account = if sub == "scan-pi" { "pi" } else { "claude-1" };
+                                    let uid = format!("{account}:{id}");
+                                    let n = conn.execute(
+                                        "INSERT INTO sessions(uid,account,id,cwd,title,titleRank,preview,firstPrompt,model,effort,access,created,updated,turns,tools,tokIn,tokOut,origin)
+                                         VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9,'ask',?10,?11,?12,?13,?14,?15,'import')
+                                         ON CONFLICT(uid) DO UPDATE SET
+                                           cwd=excluded.cwd,
+                                           title=CASE WHEN COALESCE(sessions.title,'')='' THEN excluded.title ELSE sessions.title END,
+                                           preview=excluded.preview,
+                                           updated=MAX(sessions.updated, excluded.updated),
+                                           turns=MAX(sessions.turns, excluded.turns),
+                                           tools=MAX(sessions.tools, excluded.tools),
+                                           tokIn=MAX(sessions.tokIn, excluded.tokIn),
+                                           tokOut=MAX(sessions.tokOut, excluded.tokOut)
+                                         WHERE excluded.updated > sessions.updated",
+                                        rusqlite::params![
+                                            uid,
+                                            account,
+                                            id,
+                                            row.get("cwd").and_then(Value::as_str).unwrap_or(""),
+                                            row.get("title").and_then(Value::as_str).unwrap_or(""),
+                                            row.get("preview").and_then(Value::as_str).unwrap_or(""),
+                                            row.get("firstPrompt").and_then(Value::as_str).unwrap_or(""),
+                                            row.get("model").and_then(Value::as_str),
+                                            row.get("effort").and_then(Value::as_str),
+                                            row.get("created").and_then(Value::as_i64).unwrap_or(0),
+                                            row.get("updated").and_then(Value::as_i64).unwrap_or(0),
+                                            row.get("turns").and_then(Value::as_i64).unwrap_or(0),
+                                            row.get("tools").and_then(Value::as_i64).unwrap_or(0),
+                                            row.get("tokIn").and_then(Value::as_i64).unwrap_or(0),
+                                            row.get("tokOut").and_then(Value::as_i64).unwrap_or(0),
+                                        ],
+                                    ).unwrap_or(0);
+                                    changed += n;
+                                }
+                            }
+                        }
+                    }
+                }
+                let oc_path = opencode_db::default_oc_db();
+                let stamp = opencode_db::oc_stamp(&oc_path);
+                let mut next_stamp = last_oc_stamp;
+                if stamp > last_oc_stamp {
+                    if let Some(oc_conn) = opencode_db::open_oc_db(&oc_path) {
+                        for s in opencode_db::oc_sessions(&oc_conn, last_oc_stamp) {
+                            let uid = format!("opencode:{}", s.id);
+                            let n = conn.execute(
+                                "INSERT INTO sessions(uid,account,id,cwd,title,titleRank,preview,firstPrompt,model,created,updated,turns,tools,tokIn,tokOut,origin)
+                                 VALUES(?1,'opencode',?2,?3,?4,1,'','',?5,?6,?7,?8,?9,?10,?11,'import')
+                                 ON CONFLICT(uid) DO UPDATE SET
+                                   cwd=excluded.cwd,
+                                   title=CASE WHEN COALESCE(sessions.title,'')='' THEN excluded.title ELSE sessions.title END,
+                                   updated=MAX(sessions.updated, excluded.updated),
+                                   turns=MAX(sessions.turns, excluded.turns),
+                                   tools=MAX(sessions.tools, excluded.tools),
+                                   tokIn=MAX(sessions.tokIn, excluded.tokIn),
+                                   tokOut=MAX(sessions.tokOut, excluded.tokOut)
+                                 WHERE excluded.updated > sessions.updated",
+                                rusqlite::params![
+                                    uid,
+                                    s.id,
+                                    s.cwd.unwrap_or_default(),
+                                    s.title.unwrap_or_default(),
+                                    s.model,
+                                    s.created,
+                                    s.updated,
+                                    s.turns,
+                                    s.tools,
+                                    s.tin,
+                                    s.tout,
+                                ],
+                            ).unwrap_or(0);
+                            changed += n;
+                        }
+                        next_stamp = stamp;
+                    }
+                }
+                (changed, next_stamp)
+            })
+            .await
+            .unwrap_or((0, last_oc_stamp));
+            last_oc_stamp = next_stamp;
+            if changed > 0 {
+                let _ = hub.load_registry();
+            }
+        }
+    });
 }
 
 async fn systems() -> Option<Value> {
@@ -534,6 +691,7 @@ fn initialize_api() -> std::io::Result<(hub::Hub, ApiRuntime)> {
     let db_path = db::default_db_path();
     let data_dir = db_path.parent().unwrap_or_else(|| FsPath::new("."));
     let db = db::open_default().map_err(|error| std::io::Error::other(error.to_string()))?;
+    let _ = devices::begin_devices(&db);
     let accounts_path = data_dir.join("accounts.json");
     let prefs_path = data_dir.join("prefs.json");
     let accounts = config::load_accounts(&accounts_path, None);
@@ -681,13 +839,14 @@ impl Drop for CoreJsonGuard {
         token,
         ui_dir: find_ui_dir(),
         port: bound_port,
-        hub,
+        hub: hub.clone(),
         api: Arc::new(Mutex::new(runtime)),
     });
+    spawn_background_indexer(hub, db::default_db_path());
     let app = Router::new()
         .route("/ws", get(handle_ws))
         .fallback(get(handle_asset))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
     println!("ready {bound_port}");
 
     // Optional loopback-only MCP door listener (BATON_MCP_PORT).
@@ -701,8 +860,10 @@ impl Drop for CoreJsonGuard {
             "/mcp",
             axum::routing::post({
                 let store = Arc::clone(&pass_store);
+                let mcp_state = Arc::clone(&state);
                 move |headers: HeaderMap, body: String| {
                     let store = Arc::clone(&store);
+                    let mcp_state = Arc::clone(&mcp_state);
                     async move {
                         let auth = headers
                             .get(header::AUTHORIZATION)
@@ -727,7 +888,31 @@ impl Drop for CoreJsonGuard {
                                 .get("mcp-name")
                                 .and_then(|v| v.to_str().ok()),
                         };
-                        match mcp_door::dispatch_rpc(&req, meta, &[], env!("CARGO_PKG_VERSION")) {
+                        let doors: Vec<mcp_door::DoorInfo> = {
+                            let rt = mcp_state.api.lock().await;
+                            db::kv_get(&rt.db, "connections")
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.as_array().cloned())
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter_map(|c| {
+                                    let slug = c
+                                        .get("slug")
+                                        .or_else(|| c.get("id"))
+                                        .and_then(Value::as_str)?
+                                        .to_owned();
+                                    let label = c
+                                        .get("label")
+                                        .or_else(|| c.get("name"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(&slug)
+                                        .to_owned();
+                                    Some(mcp_door::DoorInfo { slug, label })
+                                })
+                                .collect()
+                        };
+                        match mcp_door::dispatch_rpc(&req, meta, &doors, env!("CARGO_PKG_VERSION")) {
                             mcp_door::DispatchOutcome::Accepted => {
                                 StatusCode::ACCEPTED.into_response()
                             }
@@ -737,12 +922,29 @@ impl Drop for CoreJsonGuard {
                                 body.to_string(),
                             )
                                 .into_response(),
-                            mcp_door::DispatchOutcome::ToolCallStream { id, .. } => (
-                                StatusCode::OK,
-                                [(header::CONTENT_TYPE, "application/json")],
-                                json!({"jsonrpc":"2.0","id":id,"result":{"content":[]}}).to_string(),
-                            )
-                                .into_response(),
+                            mcp_door::DispatchOutcome::ToolCallStream { id, params, .. } => {
+                                let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+                                let mut stream = String::new();
+                                stream.push_str(mcp_door::sse_open());
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": format!("No live door connection available for tool '{tool}'"),
+                                    }
+                                });
+                                stream.push_str(&mcp_door::sse_message(&reply));
+                                (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "text/event-stream"),
+                                        (header::CACHE_CONTROL, "no-cache"),
+                                    ],
+                                    stream,
+                                )
+                                    .into_response()
+                            }
                         }
                     }
                 }
@@ -769,21 +971,106 @@ impl Drop for CoreJsonGuard {
                 login: env::var("BATON_GATE_LOGIN").unwrap_or_default(),
             },
         }));
-        let gate_app = Router::new().fallback({
-            let gs = Arc::clone(&gate_state);
-            move |headers: HeaderMap, uri: axum::http::Uri| {
-                let gs = Arc::clone(&gs);
-                async move {
-                    if let Some(resp) = gs.refuse(&headers, &uri) {
-                        return resp;
+        let gate_app = Router::new()
+            .route(
+                "/pair",
+                axum::routing::post({
+                    let gs = Arc::clone(&gate_state);
+                    let app_state = Arc::clone(&state);
+                    move |headers: HeaderMap, uri: axum::http::Uri, body: String| {
+                        let gs = Arc::clone(&gs);
+                        let app_state = Arc::clone(&app_state);
+                        async move {
+                            if let Some(resp) = gs.refuse(&headers, &uri) {
+                                return resp;
+                            }
+                            let Ok(payload) = serde_json::from_str::<Value>(&body) else {
+                                return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response();
+                            };
+                            let code = payload.get("code").and_then(Value::as_str).unwrap_or("");
+                            let name = payload.get("name").and_then(Value::as_str).unwrap_or("Phone");
+                            let redeemed = {
+                                let rt = app_state.api.lock().await;
+                                devices::redeem(&rt.db, code, name)
+                            };
+                            let Some(r) = redeemed else {
+                                return (StatusCode::UNAUTHORIZED, "Invalid or expired code").into_response();
+                            };
+                            let mut resp = (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                serde_json::to_string(&r.device).unwrap_or_else(|_| "{}".into()),
+                            )
+                                .into_response();
+                            if let Ok(cookie) = axum::http::HeaderValue::from_str(
+                                &gateway::GatewayState::build_set_cookie(&r.cookie, 90 * 86_400),
+                            ) {
+                                resp.headers_mut().insert(header::SET_COOKIE, cookie);
+                            }
+                            resp
+                        }
                     }
-                    if gateway::GatewayState::cookie_of(&headers).is_none() {
-                        return (StatusCode::UNAUTHORIZED, "Pairing required").into_response();
+                }),
+            )
+            .route(
+                "/ws",
+                get({
+                    let gs = Arc::clone(&gate_state);
+                    let app_state = Arc::clone(&state);
+                    move |headers: HeaderMap, uri: axum::http::Uri, ws: WebSocketUpgrade| {
+                        let gs = Arc::clone(&gs);
+                        let app_state = Arc::clone(&app_state);
+                        async move {
+                            if let Some(resp) = gs.refuse(&headers, &uri) {
+                                return resp;
+                            }
+                            let cookie = gateway::GatewayState::cookie_of(&headers);
+                            let dev = {
+                                let rt = app_state.api.lock().await;
+                                devices::authenticate(&rt.db, cookie.as_deref())
+                            };
+                            let Some(device) = dev else {
+                                return (StatusCode::UNAUTHORIZED, "Pairing required").into_response();
+                            };
+                            let view_only = device.scope == devices::Scope::View;
+                            let dev_id = device.id;
+                            ws.on_upgrade(move |socket| async move {
+                                handle_socket(
+                                    socket,
+                                    app_state,
+                                    api::ClientKind::Phone,
+                                    view_only,
+                                    Some(dev_id),
+                                )
+                                .await;
+                            })
+                            .into_response()
+                        }
                     }
-                    (StatusCode::OK, "Baton phone gateway").into_response()
+                }),
+            )
+            .fallback({
+                let gs = Arc::clone(&gate_state);
+                let app_state = Arc::clone(&state);
+                move |headers: HeaderMap, uri: axum::http::Uri| {
+                    let gs = Arc::clone(&gs);
+                    let app_state = Arc::clone(&app_state);
+                    async move {
+                        if let Some(resp) = gs.refuse(&headers, &uri) {
+                            return resp;
+                        }
+                        let cookie = gateway::GatewayState::cookie_of(&headers);
+                        let dev = {
+                            let rt = app_state.api.lock().await;
+                            devices::authenticate(&rt.db, cookie.as_deref())
+                        };
+                        if dev.is_none() {
+                            return (StatusCode::UNAUTHORIZED, "Pairing required").into_response();
+                        }
+                        (StatusCode::OK, "Baton phone gateway").into_response()
+                    }
                 }
-            }
-        });
+            });
         if let Ok(gate_listener) = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], gate_port))).await {
             tokio::spawn(async move {
                 let _ = axum::serve(gate_listener, gate_app).await;

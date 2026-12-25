@@ -1,13 +1,21 @@
 #!/bin/bash
-# Installs dist/linux to ~/.local and writes a systemd --user unit (does not enable/start it automatically).
+# Installs the Rust Baton backend + desktop shell + helpers to ~/.local and writes a systemd --user unit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SRC=dist/linux
-[ -x "$SRC/bin/baton-core" ] || { echo "Run scripts/build-linux.sh first."; exit 1; }
+UI_SRC=""
+if [ -d "dist/linux/share/baton/ui" ]; then
+  UI_SRC="dist/linux/share/baton/ui"
+elif [ -d "dist/ui" ]; then
+  UI_SRC="dist/ui"
+fi
+[ -n "$UI_SRC" ] || { echo "UI assets not found (run scripts/build-linux.sh or bun run build:ui first)."; exit 1; }
+[ -x "crates/target/release/baton-core-rs" ] || [ -x "$HOME/.local/bin/baton-core-rs" ] || {
+  echo "baton-core-rs not found (run: cargo build --release --manifest-path crates/Cargo.toml)."
+  exit 1
+}
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/baton" "$HOME/.local/share/applications" "$HOME/.config/systemd/user"
-install -m 755 "$SRC/bin/baton-core" "$HOME/.local/bin/baton-core"
 rm -rf "$HOME/.local/share/baton/ui"
-cp -R "$SRC/share/baton/ui" "$HOME/.local/share/baton/ui"
+cp -R "$UI_SRC" "$HOME/.local/share/baton/ui"
 
 for helper in baton-sys baton-secrets baton-index baton-core-rs; do
   if [ -x "crates/target/release/$helper" ]; then
@@ -34,9 +42,6 @@ DESKTOP
 fi
 
 CORE_BIN=baton-core-rs
-if [ ! -e "$HOME/.local/bin/$CORE_BIN" ]; then
-  CORE_BIN=baton-core
-fi
 
 cat > "$HOME/.config/systemd/user/baton.service" <<UNIT
 [Unit]
@@ -55,8 +60,7 @@ RestartSec=3
 WantedBy=default.target
 UNIT
 
-echo "Installed baton-core to ~/.local/bin/baton-core"
-echo "Configured systemd backend: $CORE_BIN"
+echo "Configured systemd backend: $CORE_BIN (Rust)"
 echo "Installed UI assets to ~/.local/share/baton/ui"
 echo "Wrote systemd user unit: ~/.config/systemd/user/baton.service"
 echo "To enable & start: systemctl --user daemon-reload && systemctl --user enable --now baton.service"
