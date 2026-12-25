@@ -2010,7 +2010,7 @@ fn extract_transcript_items(opened: &Value) -> Vec<relay::TranscriptItem> {
 
 async fn spawn_and_start(
     ctx: &ApiContext<'_>,
-    spec: hub::StartSpec,
+    mut spec: hub::StartSpec,
     session_id: Option<String>,
     fork: bool,
 ) -> Result<String, ApiError> {
@@ -2020,6 +2020,37 @@ async fn spawn_and_start(
         .find(|a| a.id == spec.account)
         .cloned()
         .ok_or_else(|| ApiError::Invalid("Unknown account".into()))?;
+    let native_id = spec.id.clone().unwrap_or_else(|| baton_env::rid(16));
+    spec.id = Some(native_id.clone());
+    let uid = format!("{}:{native_id}", account.id);
+    let provider = account.provider;
+    let hub_cb = ctx.hub.clone();
+    let rt = tokio::runtime::Handle::try_current().ok();
+    let on_line: drivers::LineHandler = Arc::new(move |line| {
+        let gen = hub_cb.generation(&uid);
+        for ev in drivers::parse_driver_line(provider, &line) {
+            match ev {
+                drivers::DriverEvent::Items(items) => {
+                    let _ = hub_cb.report_items(&uid, gen, &items);
+                }
+                drivers::DriverEvent::Pending(pending) => {
+                    hub_cb.set_pending(&uid, gen, pending);
+                }
+                drivers::DriverEvent::Info(info) => {
+                    hub_cb.report_info(&uid, gen, info);
+                }
+                drivers::DriverEvent::TurnEnd(result) => {
+                    if let Some(handle) = &rt {
+                        let hub_end = hub_cb.clone();
+                        let uid_end = uid.clone();
+                        handle.spawn(async move {
+                            let _ = hub_end.turn_end(&uid_end, gen, result).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
     let expanded_cwd = baton_env::expand(&spec.cwd).to_string_lossy().into_owned();
     let launch = drivers::DriverLaunch {
         account,
@@ -2032,7 +2063,7 @@ async fn spawn_and_start(
         fork,
         mcp_config_path: None,
     };
-    let driver = drivers::spawn_driver(launch, Arc::new(|_line| {}));
+    let driver = drivers::spawn_driver(launch, on_line);
     ctx.hub
         .start_session(spec, driver)
         .await

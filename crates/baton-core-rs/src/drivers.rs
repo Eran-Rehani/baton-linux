@@ -396,6 +396,263 @@ pub fn spawn_driver(launch: DriverLaunch, on_line: LineHandler) -> Arc<dyn Sessi
     Arc::new(SubprocessDriver::new(launch, on_line))
 }
 
+/// Normalized event emitted by an agent subprocess stdout JSON line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DriverEvent {
+    Items(Vec<Value>),
+    Pending(Vec<Value>),
+    Info(Value),
+    TurnEnd(Value),
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Parse one official JSON-line event from Claude (`stream-json`), Pi (`--mode rpc`),
+/// Codex (`app-server`), or ACP into normalized `DriverEvent`s for `hub.rs`.
+/// Pending approval requests are forwarded untouched (never auto-approved).
+pub fn parse_driver_line(provider: Provider, line: &Value) -> Vec<DriverEvent> {
+    let ts = now_ms();
+    match provider {
+        Provider::Claude => parse_claude_line(line, ts),
+        Provider::Pi => parse_pi_line(line, ts),
+        Provider::Codex => parse_codex_line(line, ts),
+        Provider::Acp => parse_acp_line(line, ts),
+    }
+}
+
+fn parse_claude_line(line: &Value, ts: i64) -> Vec<DriverEvent> {
+    let ty = line.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    match ty {
+        "system" => {
+            if line.get("subtype").and_then(Value::as_str) == Some("init") {
+                let mut info = serde_json::Map::new();
+                if let Some(m) = line.get("model").and_then(Value::as_str) {
+                    info.insert("model".into(), json!(m));
+                }
+                if let Some(sid) = line.get("session_id").and_then(Value::as_str) {
+                    info.insert("sessionId".into(), json!(sid));
+                }
+                if !info.is_empty() {
+                    out.push(DriverEvent::Info(Value::Object(info)));
+                }
+            }
+        }
+        "assistant" => {
+            let mut items = Vec::new();
+            if let Some(blocks) = line.pointer("/message/content").and_then(Value::as_array) {
+                for b in blocks {
+                    match b.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                items.push(json!({"k": "text", "ts": ts, "text": t}));
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                                items.push(json!({"k": "think", "ts": ts, "text": t}));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = b.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let input = b.get("input").map(Value::to_string);
+                            items.push(json!({
+                                "k": "tool",
+                                "ts": ts,
+                                "name": name,
+                                "kind": "tool",
+                                "title": name,
+                                "input": input,
+                                "status": "running"
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !items.is_empty() {
+                out.push(DriverEvent::Items(items));
+            }
+        }
+        "user" => {
+            let mut items = Vec::new();
+            if let Some(blocks) = line.pointer("/message/content").and_then(Value::as_array) {
+                for b in blocks {
+                    if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let out_text = match b.get("content") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        let status = if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+                            "error"
+                        } else {
+                            "done"
+                        };
+                        items.push(json!({
+                            "k": "tool",
+                            "ts": ts,
+                            "name": "tool",
+                            "kind": "tool",
+                            "title": "result",
+                            "out": out_text,
+                            "status": status
+                        }));
+                    }
+                }
+            }
+            if !items.is_empty() {
+                out.push(DriverEvent::Items(items));
+            }
+        }
+        "control_request" => out.push(DriverEvent::Pending(vec![line.clone()])),
+        "result" => {
+            let is_err = line.get("is_error").and_then(Value::as_bool) == Some(true)
+                || line.get("subtype").and_then(Value::as_str) == Some("error");
+            let mut res = serde_json::Map::new();
+            if is_err {
+                let err = line
+                    .get("result")
+                    .or_else(|| line.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Turn failed");
+                res.insert("error".into(), json!(err));
+            }
+            out.push(DriverEvent::TurnEnd(Value::Object(res)));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_pi_line(line: &Value, ts: i64) -> Vec<DriverEvent> {
+    let ty = line.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    match ty {
+        "message_end" | "message_update" => {
+            let mut items = Vec::new();
+            if let Some(delta) = line.pointer("/assistantMessageEvent/delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    items.push(json!({"k": "text", "ts": ts, "text": delta}));
+                }
+            } else if let Some(blocks) = line.pointer("/message/content").and_then(Value::as_array) {
+                for b in blocks {
+                    match b.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                                items.push(json!({"k": "text", "ts": ts, "text": t}));
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                                items.push(json!({"k": "think", "ts": ts, "text": t}));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !items.is_empty() {
+                out.push(DriverEvent::Items(items));
+            }
+        }
+        "extension_ui_request" => out.push(DriverEvent::Pending(vec![line.clone()])),
+        "agent_end" => out.push(DriverEvent::TurnEnd(json!({}))),
+        "response" => {
+            if line.get("success").and_then(Value::as_bool) == Some(false) {
+                let err = line.get("error").and_then(Value::as_str).unwrap_or("Pi error");
+                out.push(DriverEvent::TurnEnd(json!({"error": err})));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_codex_line(line: &Value, ts: i64) -> Vec<DriverEvent> {
+    let method = line.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = line.get("params").unwrap_or(&Value::Null);
+    let mut out = Vec::new();
+    match method {
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() {
+                    out.push(DriverEvent::Items(vec![json!({"k": "text", "ts": ts, "text": delta})]));
+                }
+            }
+        }
+        "item/completed" => {
+            if let Some(item) = params.get("item") {
+                let mapped = if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    json!({"k": "text", "ts": ts, "text": t})
+                } else {
+                    let kind = item.get("type").and_then(Value::as_str).unwrap_or("tool");
+                    json!({"k": "tool", "ts": ts, "name": kind, "kind": kind, "title": kind, "status": "done"})
+                };
+                out.push(DriverEvent::Items(vec![mapped]));
+            }
+        }
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            out.push(DriverEvent::Pending(vec![line.clone()]));
+        }
+        "turn/completed" => {
+            let status = params
+                .pointer("/turn/status")
+                .or_else(|| params.get("status"))
+                .and_then(Value::as_str);
+            if status == Some("failed") {
+                out.push(DriverEvent::TurnEnd(json!({"error": "Turn failed"})));
+            } else {
+                out.push(DriverEvent::TurnEnd(json!({})));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_acp_line(line: &Value, ts: i64) -> Vec<DriverEvent> {
+    let method = line.get("method").and_then(Value::as_str).unwrap_or("");
+    let mut out = Vec::new();
+    match method {
+        "session/update" => {
+            if let Some(update) = line.pointer("/params/update") {
+                match update.get("sessionUpdate").and_then(Value::as_str) {
+                    Some("agent_message_chunk") => {
+                        if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+                            out.push(DriverEvent::Items(vec![json!({"k": "text", "ts": ts, "text": t})]));
+                        }
+                    }
+                    Some("tool_call") => {
+                        let title = update.get("title").and_then(Value::as_str).unwrap_or("tool");
+                        out.push(DriverEvent::Items(vec![json!({
+                            "k": "tool",
+                            "ts": ts,
+                            "name": title,
+                            "kind": "tool",
+                            "title": title,
+                            "status": "running"
+                        })]));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "session/request_permission" => out.push(DriverEvent::Pending(vec![line.clone()])),
+        _ => {
+            if let Some(reason) = line.pointer("/result/stopReason").and_then(Value::as_str) {
+                out.push(DriverEvent::TurnEnd(json!({"stopReason": reason})));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +733,66 @@ mod tests {
             let cfg = drv.configure_payload(&json!({"access": "ask"}));
             assert!(cfg.is_object());
         }
+    }
+
+    #[test]
+    fn parse_driver_line_handles_all_four_providers() {
+        // Claude: init, assistant text/tool_use, control_request, result
+        let init = parse_driver_line(
+            Provider::Claude,
+            &json!({"type": "system", "subtype": "init", "model": "claude-opus", "session_id": "s1"}),
+        );
+        assert!(matches!(&init[..], [DriverEvent::Info(v)] if v["model"] == "claude-opus"));
+
+        let asst = parse_driver_line(
+            Provider::Claude,
+            &json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}),
+        );
+        assert!(matches!(&asst[..], [DriverEvent::Items(items)] if items[0]["text"] == "hi"));
+
+        let pend = parse_driver_line(Provider::Claude, &json!({"type": "control_request", "request_id": "r1"}));
+        assert!(matches!(&pend[..], [DriverEvent::Pending(p)] if p.len() == 1));
+
+        let done = parse_driver_line(Provider::Claude, &json!({"type": "result", "is_error": true, "result": "boom"}));
+        assert!(matches!(&done[..], [DriverEvent::TurnEnd(v)] if v["error"] == "boom"));
+
+        // Pi: delta, extension_ui_request, agent_end
+        let pi_d = parse_driver_line(
+            Provider::Pi,
+            &json!({"type": "message_update", "assistantMessageEvent": {"delta": "ok"}}),
+        );
+        assert!(matches!(&pi_d[..], [DriverEvent::Items(items)] if items[0]["text"] == "ok"));
+        let pi_p = parse_driver_line(Provider::Pi, &json!({"type": "extension_ui_request", "id": "u1"}));
+        assert!(matches!(&pi_p[..], [DriverEvent::Pending(_)]));
+        let pi_e = parse_driver_line(Provider::Pi, &json!({"type": "agent_end"}));
+        assert!(matches!(&pi_e[..], [DriverEvent::TurnEnd(_)]));
+
+        // Codex: delta, approval, turn/completed
+        let cx_d = parse_driver_line(
+            Provider::Codex,
+            &json!({"method": "item/agentMessage/delta", "params": {"delta": "hey"}}),
+        );
+        assert!(matches!(&cx_d[..], [DriverEvent::Items(items)] if items[0]["text"] == "hey"));
+        let cx_p = parse_driver_line(
+            Provider::Codex,
+            &json!({"method": "item/commandExecution/requestApproval", "id": "a1"}),
+        );
+        assert!(matches!(&cx_p[..], [DriverEvent::Pending(_)]));
+        let cx_e = parse_driver_line(
+            Provider::Codex,
+            &json!({"method": "turn/completed", "params": {"turn": {"status": "failed"}}}),
+        );
+        assert!(matches!(&cx_e[..], [DriverEvent::TurnEnd(v)] if v["error"] == "Turn failed"));
+
+        // ACP: update chunk, permission, stopReason
+        let acp_i = parse_driver_line(
+            Provider::Acp,
+            &json!({"method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "yo"}}}}),
+        );
+        assert!(matches!(&acp_i[..], [DriverEvent::Items(items)] if items[0]["text"] == "yo"));
+        let acp_p = parse_driver_line(Provider::Acp, &json!({"method": "session/request_permission", "id": "p1"}));
+        assert!(matches!(&acp_p[..], [DriverEvent::Pending(_)]));
+        let acp_e = parse_driver_line(Provider::Acp, &json!({"result": {"stopReason": "end_turn"}}));
+        assert!(matches!(&acp_e[..], [DriverEvent::TurnEnd(v)] if v["stopReason"] == "end_turn"));
     }
 }

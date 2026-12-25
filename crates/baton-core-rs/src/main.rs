@@ -615,6 +615,97 @@ fn spawn_background_indexer(hub: hub::Hub, db_path: PathBuf) {
     });
 }
 
+/// Periodically sweeps late triggers, auto-fires due time/session triggers via
+/// `api::dispatch("fireTrigger", ...)`, and prunes stale Slurm job watches (>14d).
+fn spawn_background_schedulers(state: Arc<AppState>) {
+    if env::var("BATON_NO_INDEX").ok().as_deref() == Some("1")
+        || env::var("BATON_NO_SCHED").ok().as_deref() == Some("1")
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick: u64 = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            tick += 1;
+            let now = relay::now_ms();
+            let due_ids: Vec<String> = {
+                let rt = state.api.lock().await;
+                let _ = relay::sweep_late_triggers(&rt.db, now);
+                relay::list_armed(&rt.db)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| match &t.when {
+                        relay::TriggerWhen::Time { at } => (*at as i64) <= now,
+                        relay::TriggerWhen::Session { uid } => state
+                            .hub
+                            .view(uid)
+                            .and_then(|v| v.get("status").and_then(Value::as_str).map(|s| s == "idle"))
+                            .unwrap_or(false),
+                        relay::TriggerWhen::Quota { .. } => false,
+                    })
+                    .map(|t| t.id)
+                    .collect()
+            };
+            for trig_id in due_ids {
+                let mut rt = state.api.lock().await;
+                let ApiRuntime {
+                    db,
+                    accounts,
+                    prefs,
+                    accounts_path,
+                    prefs_path,
+                    quota,
+                    pty,
+                    home,
+                    run_id,
+                    version,
+                } = &mut *rt;
+                let mut context = api::ApiContext {
+                    hub: &state.hub,
+                    db,
+                    accounts,
+                    prefs,
+                    accounts_path,
+                    prefs_path,
+                    quota,
+                    pty,
+                    home,
+                    run_id,
+                    version,
+                };
+                let mut sched_client = api::ApiClient::new("scheduler", |_| {});
+                let _ = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(api::dispatch(
+                        &mut context,
+                        "fireTrigger",
+                        json!({"id": trig_id}),
+                        &mut sched_client,
+                    ))
+                });
+            }
+            if tick % 6 == 0 {
+                let rt = state.api.lock().await;
+                let mut watches: Vec<Value> = db::kv_get(&rt.db, "watches")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let before = watches.len();
+                let max_age_ms: i64 = 14 * 86_400_000;
+                watches.retain(|w| {
+                    w.get("at")
+                        .and_then(Value::as_i64)
+                        .is_none_or(|at| now.saturating_sub(at) <= max_age_ms)
+                });
+                if watches.len() != before {
+                    let _ = db::kv_set(&rt.db, "watches", &json!(watches));
+                }
+            }
+        }
+    });
+}
+
 async fn systems() -> Option<Value> {
     let exe = env::current_exe().ok()?;
     let home = PathBuf::from(env::var_os("HOME")?);
@@ -843,6 +934,7 @@ impl Drop for CoreJsonGuard {
         api: Arc::new(Mutex::new(runtime)),
     });
     spawn_background_indexer(hub, db::default_db_path());
+    spawn_background_schedulers(Arc::clone(&state));
     let app = Router::new()
         .route("/ws", get(handle_ws))
         .fallback(get(handle_asset))
