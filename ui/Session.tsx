@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { Session } from "../core/types.ts";
-import type { Changes } from "../core/git.ts";
+import type { Session } from "./shared/types.ts";
+import type { Changes } from "./shared/types.ts";
 import { Badge, Btn, Empty, Marks, Menu, Seg, State, useOnce } from "./bits.tsx";
 import { Composer } from "./Composer.tsx";
 import { base, model, num, project, statusWord, tilde, usd, when } from "./format.ts";

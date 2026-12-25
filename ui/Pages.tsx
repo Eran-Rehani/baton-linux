@@ -1,5 +1,5 @@
 import { useMemo, useState } from "preact/hooks";
-import type { Ensemble, Monitor, Quota, Reserve, Session } from "../core/types.ts";
+import type { Ensemble, Monitor, Quota, Reserve, Session } from "./shared/types.ts";
 import { Badge, Beat, Btn, Empty, Info, Menu, Meter, Notices, Seg, State, Toggle, useOnce } from "./bits.tsx";
 import { Bars, Lines } from "./Charts.tsx";
 import { ago, model, num, plural, project, span, tilde, usd, when } from "./format.ts";

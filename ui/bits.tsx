@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { QuotaWindow, Session } from "../core/types.ts";
+import type { QuotaWindow, Session } from "./shared/types.ts";
 import { ago, pctLeft, plural, span, when } from "./format.ts";
 import { Icon } from "./icons.tsx";
 import { acc, checkNotices, clock, isPhone, native, notices, openNoticeSettings, rpc, slow, toast, triggers } from "./store.ts";

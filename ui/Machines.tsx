@@ -1,7 +1,7 @@
 // The owner's machines: an overview, and one page per machine with its jobs, files and terminal.
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { Entry, Job, Machine } from "../core/machines/types.ts";
-import type { Monitor } from "../core/types.ts";
+import type { Entry, Job, Machine } from "./shared/machines/types.ts";
+import type { Monitor } from "./shared/types.ts";
 import { Btn, Empty, Menu, Seg, useOnce } from "./bits.tsx";
 import { Sheet } from "./Dialogs.tsx";
 import { ago, num, plural, span } from "./format.ts";

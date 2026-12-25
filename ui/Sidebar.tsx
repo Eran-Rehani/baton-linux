@@ -1,6 +1,6 @@
 import { signal } from "@preact/signals";
 import { useState } from "preact/hooks";
-import type { Session } from "../core/types.ts";
+import type { Session } from "./shared/types.ts";
 import { Badge, Btn, Marks, Menu, Since } from "./bits.tsx";
 import { pctLeft, project, span } from "./format.ts";
 import { Icon, Mark } from "./icons.tsx";

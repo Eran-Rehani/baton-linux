@@ -19,7 +19,7 @@ import {
   sessions,
   view,
 } from "./store.ts";
-import type { Session } from "../core/types.ts";
+import type { Session } from "./shared/types.ts";
 interface Hit {
   k: string;
   icon?: string;

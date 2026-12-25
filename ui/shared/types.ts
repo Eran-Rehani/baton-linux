@@ -300,3 +300,14 @@ export interface UsageRow {
   cost: number | null;
   msgs: number;
 }
+
+export interface Changes {
+  repo: string | null;
+  branch?: string;
+  ahead?: number;
+  behind?: number;
+  files: (DiffFile & { status: string })[];
+  more?: number;
+  /** The diff was too large to read completely; some files are listed without it. */
+  cut?: boolean;
+}

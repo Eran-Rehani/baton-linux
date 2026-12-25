@@ -1,4 +1,4 @@
-import type { Item, Session } from "../core/types.ts";
+import type { Item, Session } from "./shared/types.ts";
 import { home, slow } from "./store.ts";
 export const base = (p: string) => p.replace(/\/+$/, "").split("/").pop() || p;
 export const tilde = (p: string) => (home.value && p.startsWith(home.value) ? "~" + p.slice(home.value.length) : p);

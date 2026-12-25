@@ -1,6 +1,6 @@
 // The owner's accounts at other services: an overview, one page per connection, and the sheet that connects a new one.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { GOOGLE_PAGE, SERVICES, mayUse, service, type Changing, type Connection, type Reading } from "../core/connections/catalog.ts";
+import { GOOGLE_PAGE, SERVICES, mayUse, service, type Changing, type Connection, type Reading } from "./shared/connections/catalog.ts";
 import { Badge, Btn, Empty, Info, Menu, Seg, Toggle, openLink } from "./bits.tsx";
 import { Sheet } from "./Dialogs.tsx";
 import { ago, when } from "./format.ts";

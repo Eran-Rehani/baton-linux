@@ -150,9 +150,9 @@ cargo test --workspace --manifest-path crates/Cargo.toml
 # Desktop shell (2 tests)
 cargo test --manifest-path shell-linux/Cargo.toml
 
-# Legacy TS typecheck & checks
-bun x tsc -p .
-TZ=Europe/Moscow bash scripts/test.sh linux machines review2 unit connections-unit remote-unit
+# Preact UI typecheck & bundle
+bun run typecheck
+bun run build:ui
 ```
 
 ## License

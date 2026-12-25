@@ -1,9 +1,9 @@
 import { batch, computed, signal } from "@preact/signals";
-import { byExpiry, outlook } from "../core/advice.ts";
-import { DOES, PATIENCE } from "../core/calls.ts";
-import type { Connection } from "../core/connections/catalog.ts";
-import type { Machine } from "../core/machines/types.ts";
-import type { Account, AccountCaps, Ensemble, Item, Link, Monitor, Prefs, Quota, Session, Trigger, Verdict } from "../core/types.ts";
+import { byExpiry, outlook } from "./shared/advice.ts";
+import { DOES, PATIENCE } from "./shared/calls.ts";
+import type { Connection } from "./shared/connections/catalog.ts";
+import type { Machine } from "./shared/machines/types.ts";
+import type { Account, AccountCaps, Ensemble, Item, Link, Monitor, Prefs, Quota, Session, Trigger, Verdict } from "./shared/types.ts";
 
 // ---------------------------------------------------------------- native shell
 const mh = (window as any).webkit?.messageHandlers?.baton;

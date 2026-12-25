@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { limits, telling, type Ranked } from "../core/advice.ts";
-import type { Access, Img } from "../core/types.ts";
+import { limits, telling, type Ranked } from "./shared/advice.ts";
+import type { Access, Img } from "./shared/types.ts";
 import { Badge, Btn, Menu, Seg, tip } from "./bits.tsx";
 import { Editor, ModelPick } from "./Composer.tsx";
 import { pctLeft, project, span, tilde, when } from "./format.ts";

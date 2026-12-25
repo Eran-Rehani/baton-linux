@@ -1,5 +1,5 @@
 import { useState } from "preact/hooks";
-import type { Session } from "../core/types.ts";
+import type { Session } from "./shared/types.ts";
 import { Badge, Btn, Marks, Meter, Notices, Since } from "./bits.tsx";
 import { project, when } from "./format.ts";
 import { Icon } from "./icons.tsx";

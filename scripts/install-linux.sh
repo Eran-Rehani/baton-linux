@@ -2,13 +2,8 @@
 # Installs the Rust Baton backend + desktop shell + helpers to ~/.local and writes a systemd --user unit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-UI_SRC=""
-if [ -d "dist/linux/share/baton/ui" ]; then
-  UI_SRC="dist/linux/share/baton/ui"
-elif [ -d "dist/ui" ]; then
-  UI_SRC="dist/ui"
-fi
-[ -n "$UI_SRC" ] || { echo "UI assets not found (run scripts/build-linux.sh or bun run build:ui first)."; exit 1; }
+UI_SRC="dist/ui"
+[ -d "$UI_SRC" ] || { echo "UI assets not found (run: bun run build:ui)."; exit 1; }
 [ -x "crates/target/release/baton-core-rs" ] || [ -x "$HOME/.local/bin/baton-core-rs" ] || {
   echo "baton-core-rs not found (run: cargo build --release --manifest-path crates/Cargo.toml)."
   exit 1

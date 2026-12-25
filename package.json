@@ -1,12 +1,11 @@
 {
-  "name": "baton",
+  "name": "baton-linux",
   "version": "2.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "scripts/dev.sh",
-    "build": "scripts/build.sh",
-    "test": "bun test tests"
+    "build:ui": "bash scripts/build-ui.sh",
+    "typecheck": "bun x tsc -p ."
   },
   "dependencies": {
     "@preact/signals": "^2.0.0",

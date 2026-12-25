@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { atReserve } from "../core/advice.ts";
-import type { Access, Img, Session } from "../core/types.ts";
+import { atReserve } from "./shared/advice.ts";
+import type { Access, Img, Session } from "./shared/types.ts";
 import { Btn, Menu } from "./bits.tsx";
 import { ACCESS, EFFORT, model as nice, when } from "./format.ts";
 import { Icon } from "./icons.tsx";

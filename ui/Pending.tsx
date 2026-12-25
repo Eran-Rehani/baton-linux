@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
-import type { Pending, Session } from "../core/types.ts";
+import type { Pending, Session } from "./shared/types.ts";
 import { Btn } from "./bits.tsx";
 import { Icon } from "./icons.tsx";
 import { highlight } from "./markdown.ts";

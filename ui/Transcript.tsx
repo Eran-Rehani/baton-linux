@@ -1,7 +1,7 @@
 import { Fragment } from "preact";
 import { memo } from "preact/compat";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { DiffFile, Item, Session, Todo } from "../core/types.ts";
+import type { DiffFile, Item, Session, Todo } from "./shared/types.ts";
 import { Beat, Btn, openLink } from "./bits.tsx";
 import { model, plural, span, summary, tally, tilde, time } from "./format.ts";
 import { Icon } from "./icons.tsx";
