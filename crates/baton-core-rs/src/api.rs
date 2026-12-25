@@ -4,8 +4,8 @@
 //! Rust implementation are intentionally closed and return `ApiError::Unsupported`.
 
 use crate::{
-    baton_env, config, connections, db, git, hub, insights, policy, pty, quota, relay, systems,
-    transcript,
+    baton_env, config, connections, db, drivers, git, hub, insights, policy, pty, quota, relay,
+    ssh, systems, transcript,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -172,10 +172,6 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "brief",
     "exportMd",
     "quotabar",
-    "quit",
-];
-
-pub const UNSUPPORTED_METHODS: &[&str] = &[
     "start",
     "branch",
     "takeover",
@@ -194,7 +190,10 @@ pub const UNSUPPORTED_METHODS: &[&str] = &[
     "machineFetch",
     "machineScreen",
     "machineLogin",
+    "quit",
 ];
+
+pub const UNSUPPORTED_METHODS: &[&str] = &[];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -834,6 +833,369 @@ pub async fn dispatch(
             db::kv_set(ctx.db, "machines", &json!(list))?;
             Ok(json!(list))
         }
+        "machineJob" => {
+            let m = find_machine(ctx.db, id())?;
+            let place = require_cluster(&m)?;
+            let job = valid_job_id(string(&params, "job"))?;
+            let out = ssh_script(&place, &format!("scontrol show job -o '{job}'\n"))?;
+            Ok(json!({"id": job, "raw": out.trim()}))
+        }
+        "machineLog" => {
+            let m = find_machine(ctx.db, id())?;
+            let place = require_cluster(&m)?;
+            let job = valid_job_id(string(&params, "job"))?;
+            let detail = ssh_script(&place, &format!("scontrol show job -o '{job}'\n"))?;
+            let log_path = detail
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("StdOut="))
+                .filter(|s| !s.is_empty() && *s != "(null)")
+                .ok_or_else(|| ApiError::Invalid("No output yet".into()))?;
+            if ssh::is_closed(&place, &[log_path]) {
+                return Err(ApiError::Invalid(
+                    "Closed until these results are scored".into(),
+                ));
+            }
+            let esc = sh_single_quote(log_path);
+            let out = ssh_script(
+                &place,
+                &format!(
+                    "test -f {esc} || {{ echo '@missing'; exit 0; }}\nsz=$(wc -c < {esc})\necho \"@size:$sz\"\ntail -c 262144 {esc}\n"
+                ),
+            )?;
+            if out.starts_with("@missing") {
+                return Err(ApiError::Invalid("No output yet".into()));
+            }
+            let (size, body) = parse_size_header(&out);
+            Ok(json!({"text": strip_ansi_progress(body), "size": size}))
+        }
+        "machineWatch" => {
+            let m = find_machine(ctx.db, id())?;
+            let mid = machine_id(&m);
+            let job: String = string(&params, "job").chars().take(80).collect();
+            if job.is_empty() {
+                return Err(ApiError::Invalid("Missing job id".into()));
+            }
+            let on = boolean(&params, "on");
+            let mut watches: Vec<Value> = db::kv_get(ctx.db, "watches")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            watches.retain(|w| {
+                !(w.get("machine").and_then(Value::as_str) == Some(&mid)
+                    && w.get("id").and_then(Value::as_str) == Some(job.as_str()))
+            });
+            if on {
+                if watches.len() >= 60 {
+                    return Err(ApiError::Invalid("Too many jobs are watched already".into()));
+                }
+                watches.push(json!({
+                    "machine": mid,
+                    "id": job,
+                    "name": optional_string(&params, "name").unwrap_or(&job),
+                    "at": relay::now_ms(),
+                }));
+            }
+            db::kv_set(ctx.db, "watches", &json!(watches))?;
+            Ok(json!(watches))
+        }
+        "machineCancel" => {
+            let m = find_machine(ctx.db, id())?;
+            let place = require_cluster(&m)?;
+            let job = valid_job_id(string(&params, "job"))?;
+            let out = ssh_script(
+                &place,
+                &format!("scancel '{job}' && echo '@cancelled'\n"),
+            )?;
+            if out.contains("@closed") {
+                return Err(ApiError::Invalid(
+                    "This job belongs to a closed study. Use its own tools.".into(),
+                ));
+            }
+            if !out.contains("@cancelled") {
+                return Err(ApiError::Internal("The cluster did not cancel it".into()));
+            }
+            Ok(json!({"ok": true, "job": job}))
+        }
+        "machineFiles" => {
+            let m = find_machine(ctx.db, id())?;
+            let place = machine_place(&m)?;
+            let path = optional_string(&params, "path")
+                .filter(|s| !s.is_empty())
+                .unwrap_or("~");
+            let path: String = path.chars().take(2000).collect();
+            if ssh::is_closed(&place, &[&path]) {
+                return Err(ApiError::Invalid(
+                    "Closed until these results are scored".into(),
+                ));
+            }
+            let esc = sh_single_quote(&path);
+            let out = ssh_script(
+                &place,
+                &format!(
+                    "target={esc}\ntest -d \"$target\" || {{ echo '@missing'; exit 0; }}\nls -la -- \"$target\"\n"
+                ),
+            )?;
+            if out.starts_with("@missing") {
+                return Err(ApiError::Invalid("This folder cannot be opened".into()));
+            }
+            Ok(json!({"path": path, "listing": out}))
+        }
+        "machinePreview" => {
+            let m = find_machine(ctx.db, id())?;
+            let place = machine_place(&m)?;
+            let path: String = string(&params, "path").chars().take(2000).collect();
+            if path.is_empty() {
+                return Err(ApiError::Invalid("Missing file path".into()));
+            }
+            if ssh::is_closed(&place, &[&path]) {
+                return Err(ApiError::Invalid(
+                    "Closed until these results are scored".into(),
+                ));
+            }
+            let esc = sh_single_quote(&path);
+            let out = ssh_script(
+                &place,
+                &format!(
+                    "f={esc}\ntest -f \"$f\" || {{ echo '@missing'; exit 0; }}\nsz=$(wc -c < \"$f\")\necho \"@size:$sz\"\nhead -c 262144 \"$f\"\n"
+                ),
+            )?;
+            if out.starts_with("@missing") {
+                return Err(ApiError::Invalid("This file cannot be read".into()));
+            }
+            let (size, body) = parse_size_header(&out);
+            if body.as_bytes().iter().take(8000).any(|&b| b == 0) {
+                return Ok(json!({"size": size}));
+            }
+            let cut = size > body.len() as u64;
+            Ok(json!({
+                "size": size,
+                "text": strip_ansi_progress(body),
+                "cut": cut,
+            }))
+        }
+        "machineFetch" => {
+            let m = find_machine(ctx.db, id())?;
+            let place = machine_place(&m)?;
+            let path: String = string(&params, "path").chars().take(2000).collect();
+            if path.is_empty() {
+                return Err(ApiError::Invalid("Missing file path".into()));
+            }
+            if ssh::is_closed(&place, &[&path]) {
+                return Err(ApiError::Invalid(
+                    "Closed until these results are scored".into(),
+                ));
+            }
+            let esc = sh_single_quote(&path);
+            let check = ssh_script(
+                &place,
+                &format!(
+                    "f={esc}\ntest -f \"$f\" || {{ echo '@missing'; exit 0; }}\nwc -c < \"$f\"\n"
+                ),
+            )?;
+            if check.starts_with("@missing") {
+                return Err(ApiError::Invalid("This file cannot be read".into()));
+            }
+            let size: u64 = check.trim().parse().unwrap_or(0);
+            if size > 4_000_000_000 {
+                return Err(ApiError::Invalid(
+                    "Larger than 4 GB: copy it with rsync".into(),
+                ));
+            }
+            let downloads = ctx.home.join("Downloads");
+            std::fs::create_dir_all(&downloads)
+                .map_err(|e| ApiError::Internal(format!("mkdir Downloads: {e}")))?;
+            let raw_name = Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .replace(['/', ':'], "_");
+            let to = allocate_unique_download(&downloads, &raw_name)?;
+            let part = PathBuf::from(format!("{}.part", to.display()));
+            let uid_num = unsafe { libc::geteuid() };
+            let remote_src = escape_scp_globs(&path);
+            let args = ssh::scp_args(&place, uid_num, &remote_src, &part.to_string_lossy())
+                .ok_or_else(|| ApiError::Invalid("Machine has no SSH alias".into()))?;
+            let status = Command::new(&args[0])
+                .args(&args[1..])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output();
+            match status {
+                Ok(out) if out.status.success() && part.exists() => {
+                    std::fs::rename(&part, &to)
+                        .map_err(|e| ApiError::Internal(format!("rename download: {e}")))?;
+                    Ok(json!(baton_env::tilde(&to.to_string_lossy())))
+                }
+                Ok(out) => {
+                    let _ = std::fs::remove_file(&part);
+                    let _ = std::fs::remove_file(&to);
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no answer");
+                    Err(ApiError::Internal(format!("Copying failed: {last}")))
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part);
+                    let _ = std::fs::remove_file(&to);
+                    Err(ApiError::Internal(format!("Copying failed: {e}")))
+                }
+            }
+        }
+        "machineScreen" => {
+            let m = find_machine(ctx.db, id())?;
+            let place = machine_place(&m)?;
+            let screen = m
+                .get("screen")
+                .ok_or_else(|| ApiError::Invalid("No screen on this machine".into()))?;
+            let alias = ssh::current_alias(&place)
+                .ok_or_else(|| ApiError::Invalid("No screen on this machine".into()))?;
+            let host = screen
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or(&alias);
+            if !valid_host(host) {
+                return Err(ApiError::Invalid("Invalid host address".into()));
+            }
+            let kind = screen.get("kind").and_then(Value::as_str).unwrap_or("rdp");
+            match kind {
+                "moonlight" => {
+                    let ml = baton_env::which("moonlight", None)
+                        .ok_or_else(|| ApiError::Internal("Moonlight is not installed".into()))?;
+                    let app = screen
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Desktop");
+                    Command::new(ml)
+                        .args(["stream", host, app])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| ApiError::Internal(format!("Moonlight failed: {e}")))?;
+                    Ok(Value::Null)
+                }
+                "vnc" => {
+                    let target = if host.contains(':') && !host.starts_with('[') {
+                        format!("[{host}]")
+                    } else {
+                        host.to_string()
+                    };
+                    Command::new("xdg-open")
+                        .arg(format!("vnc://{target}"))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| ApiError::Internal(format!("VNC launch failed: {e}")))?;
+                    Ok(Value::Null)
+                }
+                _ => {
+                    let port: u16 = 13389;
+                    let uid_num = unsafe { libc::geteuid() };
+                    let mut opts = ssh::options(&place, uid_num);
+                    opts.extend([
+                        "-o".into(),
+                        "ExitOnForwardFailure=yes".into(),
+                        "-f".into(),
+                        "-N".into(),
+                        "-L".into(),
+                        format!("127.0.0.1:{port}:127.0.0.1:3389"),
+                        alias,
+                    ]);
+                    let out = Command::new("/usr/bin/ssh")
+                        .args(&opts)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .map_err(|e| ApiError::Internal(format!("SSH tunnel failed: {e}")))?;
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        if err.to_lowercase().contains("address already in use")
+                            || err.to_lowercase().contains("forwarding failed")
+                        {
+                            return Err(ApiError::Internal(format!(
+                                "Local port {port} is already in use"
+                            )));
+                        }
+                        return Err(ApiError::Internal(format!(
+                            "{} is not reachable",
+                            place.name
+                        )));
+                    }
+                    let rdp = baton_env::which("xfreerdp3", None)
+                        .or_else(|| baton_env::which("xfreerdp", None))
+                        .ok_or_else(|| {
+                            ApiError::Internal(
+                                "xfreerdp3 or xfreerdp is needed to show this screen".into(),
+                            )
+                        })?;
+                    Command::new(rdp)
+                        .arg(format!("/v:127.0.0.1:{port}"))
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|e| ApiError::Internal(format!("RDP launch failed: {e}")))?;
+                    Ok(Value::Null)
+                }
+            }
+        }
+        "machineLogin" => {
+            let m = find_machine(ctx.db, id())?;
+            let login_cmd = m
+                .get("login")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ApiError::Invalid("This machine needs no login".into()))?;
+            let name: String = m
+                .get("name")
+                .or_else(|| m.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or("machine")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                .collect();
+            let run_dir = ctx.home.join(".local/share/baton/run");
+            std::fs::create_dir_all(&run_dir)
+                .map_err(|e| ApiError::Internal(format!("mkdir run: {e}")))?;
+            let script_path = run_dir.join(format!("login-{}-{}.sh", machine_id(&m), baton_env::rid(6)));
+            let body = format!(
+                "#!/bin/sh\necho \"Login to {name}\"\n{login_cmd} && echo \"Open. You can close this window.\"\n"
+            );
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o700)
+                    .open(&script_path)
+                    .map_err(|e| ApiError::Internal(format!("write login script: {e}")))?;
+                f.write_all(body.as_bytes())
+                    .map_err(|e| ApiError::Internal(format!("write login script: {e}")))?;
+            }
+            let term = std::env::var("TERMINAL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ["kitty", "alacritty", "foot", "x-terminal-emulator", "xterm"]
+                        .into_iter()
+                        .find(|b| baton_env::which(b, None).is_some())
+                        .map(str::to_string)
+                })
+                .ok_or_else(|| ApiError::Internal("No terminal emulator found".into()))?;
+            Command::new(&term)
+                .args(["-e", &script_path.to_string_lossy()])
+                .current_dir(ctx.home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| ApiError::Internal(format!("Failed to launch {term}: {e}")))?;
+            Ok(json!({"terminal": term, "script": baton_env::tilde(&script_path.to_string_lossy())}))
+        }
         "tty" => Ok(json!({"terms": ctx.pty.count()})),
         "terminal" => {
             let raw = optional_string(&params, "cwd").unwrap_or("");
@@ -977,6 +1339,605 @@ pub async fn dispatch(
             "runtime": "rust",
             "note": "Use `baton-core-rs bar --json` for Waybar/i3bar",
         })),
+        "start" => {
+            let account = string(&params, "account").to_owned();
+            if account.is_empty() {
+                return Err(ApiError::Invalid("Missing account".into()));
+            }
+            let cwd = optional_string(&params, "cwd")
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| ctx.home.to_string_lossy().into_owned());
+            let spec = hub::StartSpec {
+                account,
+                cwd,
+                prompt: string(&params, "prompt").to_owned(),
+                id: optional_string(&params, "id").map(str::to_owned),
+                title: optional_string(&params, "title").map(str::to_owned),
+                model: optional_string(&params, "model").map(str::to_owned),
+                effort: optional_string(&params, "effort").map(str::to_owned),
+                access: parse_access(&params, "access"),
+                confirm: confirmations(),
+                read_only: boolean(&params, "readOnly"),
+            };
+            let nu = spawn_and_start(ctx, spec, None, false).await?;
+            Ok(json!(nu))
+        }
+        "branch" => {
+            let src_uid = uid();
+            let row = ctx
+                .hub
+                .row(src_uid)
+                .ok_or_else(|| ApiError::Invalid("This session no longer exists".into()))?;
+            let conf = ctx.hub.conf(src_uid);
+            let view = ctx.hub.view(src_uid).unwrap_or(Value::Null);
+            let account = optional_string(&params, "account")
+                .or_else(|| row.data.get("account").and_then(Value::as_str))
+                .ok_or_else(|| ApiError::Invalid("Missing account on source session".into()))?
+                .to_owned();
+            let cwd = optional_string(&params, "cwd")
+                .or_else(|| row.data.get("cwd").and_then(Value::as_str))
+                .ok_or_else(|| ApiError::Invalid("Missing cwd on source session".into()))?
+                .to_owned();
+            let native_id = row
+                .data
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let base_title = view
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| row.data.get("title").and_then(Value::as_str))
+                .unwrap_or(src_uid);
+            let model = optional_string(&params, "model")
+                .or_else(|| conf.get("model").and_then(Value::as_str))
+                .or_else(|| row.data.get("model").and_then(Value::as_str))
+                .map(str::to_owned);
+            let effort = optional_string(&params, "effort")
+                .or_else(|| conf.get("effort").and_then(Value::as_str))
+                .or_else(|| row.data.get("effort").and_then(Value::as_str))
+                .map(str::to_owned);
+            let access = parse_access(&params, "access")
+                .or_else(|| parse_access(&conf, "access"))
+                .or_else(|| {
+                    row.data
+                        .get("access")
+                        .and_then(Value::as_str)
+                        .and_then(|s| match s {
+                            "plan" => Some(config::Access::Plan),
+                            "ask" => Some(config::Access::Ask),
+                            "edits" => Some(config::Access::Edits),
+                            "auto" => Some(config::Access::Auto),
+                            "full" => Some(config::Access::Full),
+                            _ => None,
+                        })
+                });
+            let read_only = params
+                .get("readOnly")
+                .and_then(Value::as_bool)
+                .or_else(|| conf.get("readOnly").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let title = format!("{base_title} (branch)");
+            let mut confirm = confirmations();
+            if let Some(over_confirm) = params.get("over").and_then(|v| v.get("confirm")) {
+                if let Some(arr) = over_confirm.as_array() {
+                    confirm.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+            }
+            let spec = hub::StartSpec {
+                account,
+                cwd,
+                prompt: string(&params, "prompt").to_owned(),
+                id: None,
+                title: Some(title),
+                model,
+                effort,
+                access,
+                confirm,
+                read_only,
+            };
+            let nu = spawn_and_start(ctx, spec, native_id, true).await?;
+            let _ = relay::insert_link(
+                ctx.db,
+                relay::LinkKind::Branch,
+                src_uid,
+                &nu,
+                relay::now_ms(),
+                None,
+            );
+            Ok(json!(nu))
+        }
+        "takeover" => {
+            let target_uid = uid();
+            let row = ctx
+                .hub
+                .row(target_uid)
+                .ok_or_else(|| ApiError::Invalid("This session no longer exists".into()))?;
+            let view = ctx.hub.view(target_uid);
+            let pid_opt = row
+                .data
+                .get("pid")
+                .and_then(Value::as_i64)
+                .or_else(|| view.as_ref().and_then(|v| v.get("pid")).and_then(Value::as_i64))
+                .filter(|&p| p > 0)
+                .and_then(|p| libc::pid_t::try_from(p).ok());
+            if let Some(pid) = pid_opt {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                if alive {
+                    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+                    let mut still_alive = true;
+                    for _ in 0..40 {
+                        std::thread::sleep(Duration::from_millis(150));
+                        if unsafe { libc::kill(pid, 0) } != 0 {
+                            still_alive = false;
+                            break;
+                        }
+                    }
+                    if still_alive {
+                        return Err(ApiError::Internal(
+                            "The terminal session did not close. Exit it there, then try again."
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            Ok(json!({"uid": target_uid, "ok": true}))
+        }
+        "handoff" => {
+            let src_uid = uid();
+            let row = ctx
+                .hub
+                .row(src_uid)
+                .ok_or_else(|| ApiError::Invalid("This session no longer exists".into()))?;
+            let view = ctx.hub.view(src_uid).unwrap_or(Value::Null);
+            let from_id = row
+                .data
+                .get("account")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let to_id = string(&params, "account");
+            let from_acc = ctx
+                .accounts
+                .iter()
+                .find(|a| a.id == from_id)
+                .cloned()
+                .ok_or_else(|| ApiError::Invalid("Unknown source account".into()))?;
+            let to_acc = ctx
+                .accounts
+                .iter()
+                .find(|a| a.id == to_id)
+                .cloned()
+                .ok_or_else(|| ApiError::Invalid("Unknown account".into()))?;
+            let cwd = row
+                .data
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let title = view
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(src_uid)
+                .to_owned();
+            let mode = optional_string(&params, "mode").unwrap_or("brief");
+            match mode {
+                "move" => {
+                    if let Some(reason) = policy::can_move(&from_acc, &to_acc) {
+                        return Err(ApiError::Invalid(reason));
+                    }
+                    if policy::folder_verdict(&to_acc, ctx.prefs, Path::new(&cwd))
+                        == policy::FolderVerdict::Deny
+                    {
+                        return Err(ApiError::Invalid(format!(
+                            "{} may not be used in this folder.",
+                            to_acc.label
+                        )));
+                    }
+                    let status = view
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if status == "working" || status == "waiting" {
+                        return Err(ApiError::Invalid(
+                            "Wait for the current turn to finish, or stop it first.".into(),
+                        ));
+                    }
+                    let src_path = row
+                        .data
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(PathBuf::from)
+                        .filter(|p| p.exists())
+                        .ok_or_else(|| {
+                            ApiError::Invalid("The stored conversation was not found.".into())
+                        })?;
+                    let native_id = row
+                        .data
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let file_name = src_path
+                        .file_name()
+                        .ok_or_else(|| ApiError::Invalid("Invalid source path".into()))?;
+                    let project_dir = src_path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .unwrap_or(std::ffi::OsStr::new("default"));
+                    let dst_root = baton_env::expand(&to_acc
+                        .config_dir
+                        .clone()
+                        .unwrap_or_else(|| "~/.claude".into()));
+                    let dst = dst_root.join("projects").join(project_dir).join(file_name);
+                    if dst.exists() {
+                        return Err(ApiError::Invalid(format!(
+                            "{} already has a copy of this conversation.",
+                            to_acc.label
+                        )));
+                    }
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| ApiError::Internal(format!("mkdir projects: {e}")))?;
+                    }
+                    std::fs::copy(&src_path, &dst)
+                        .map_err(|e| ApiError::Internal(format!("copy session: {e}")))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &dst,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    let side_src = src_path.with_extension("");
+                    if side_src.is_dir() {
+                        let side_dst = dst.with_extension("");
+                        copy_dir_recursive(&side_src, &side_dst)?;
+                    }
+                    let _ = ctx.hub.release(src_uid).await;
+                    let nu = format!("{}:{native_id}", to_acc.id);
+                    let _ = relay::insert_link(
+                        ctx.db,
+                        relay::LinkKind::Move,
+                        src_uid,
+                        &nu,
+                        relay::now_ms(),
+                        None,
+                    );
+                    Ok(json!(nu))
+                }
+                "brief" => {
+                    if let Some(reason) = policy::can_brief(&to_acc, ctx.prefs, Path::new(&cwd)) {
+                        return Err(ApiError::Invalid(reason));
+                    }
+                    let mut brief_text = if let Some(t) = optional_string(&params, "text") {
+                        t.to_owned()
+                    } else {
+                        session_brief(ctx, src_uid, Some(&to_acc))
+                            .await?
+                            .0
+                    };
+                    if policy::crosses(&from_acc, &to_acc) {
+                        brief_text = relay::strip_record(&brief_text);
+                    }
+                    if !cwd.is_empty() && !Path::new(&cwd).exists() {
+                        return Err(ApiError::Invalid(
+                            "The folder of this session no longer exists".into(),
+                        ));
+                    }
+                    let instruction = optional_string(&params, "instruction")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(
+                            "Continue from here. First check the current state yourself, then carry on with the open work.",
+                        );
+                    let spec = hub::StartSpec {
+                        account: to_acc.id.clone(),
+                        cwd,
+                        prompt: format!("{brief_text}\n\n## Your task\n{instruction}"),
+                        id: None,
+                        title: Some(title),
+                        model: optional_string(&params, "model").map(str::to_owned),
+                        effort: optional_string(&params, "effort").map(str::to_owned),
+                        access: parse_access(&params, "access"),
+                        confirm: confirmations(),
+                        read_only: false,
+                    };
+                    let nu = spawn_and_start(ctx, spec, None, false).await?;
+                    let _ = relay::insert_link(
+                        ctx.db,
+                        relay::LinkKind::Handoff,
+                        src_uid,
+                        &nu,
+                        relay::now_ms(),
+                        None,
+                    );
+                    Ok(json!(nu))
+                }
+                other => Err(ApiError::Invalid(format!("Unknown handoff mode '{other}'"))),
+            }
+        }
+        "crosscheck" => {
+            let nu = do_crosscheck(ctx, uid(), &params).await?;
+            Ok(json!(nu))
+        }
+        "sendBack" => {
+            let checker_uid = uid();
+            let link = relay::list_links(ctx.db)?
+                .into_iter()
+                .find(|l| l.kind == relay::LinkKind::Check && l.to == checker_uid)
+                .ok_or_else(|| ApiError::Invalid("This session is not a cross-check".into()))?;
+            let opened = ctx
+                .hub
+                .open(checker_uid, true)
+                .await
+                .map_err(ApiError::from)?;
+            let items = extract_transcript_items(&opened);
+            let view = ctx.hub.view(checker_uid).unwrap_or(Value::Null);
+            let acc_id = view
+                .get("account")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let reviewer_label = ctx
+                .accounts
+                .iter()
+                .find(|a| a.id == acc_id)
+                .map(|a| a.label.as_str())
+                .unwrap_or(acc_id);
+            let reviewer_model = view
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let text = relay::build_send_back_prompt(reviewer_label, reviewer_model, &items);
+            ctx.hub
+                .send(
+                    &link.from,
+                    hub::SendSpec {
+                        text,
+                        images: Vec::new(),
+                        mode: hub::SendMode::Steer,
+                        confirm: confirmations(),
+                    },
+                )
+                .await?;
+            Ok(json!(link.from))
+        }
+        "ensemble" => {
+            let prompt = string(&params, "prompt").to_owned();
+            let cwd = optional_string(&params, "cwd")
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| ctx.home.to_string_lossy().into_owned());
+            let isolate = boolean(&params, "isolate");
+            let members_in = array(&params, "members");
+            if members_in.is_empty() {
+                return Err(ApiError::Invalid("Ensemble needs at least one member".into()));
+            }
+            let title: String = prompt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(80)
+                .collect();
+            let mut ens = relay::Ensemble {
+                id: baton_env::rid(12),
+                title: title.clone(),
+                prompt: prompt.clone(),
+                project: project_of_cwd(&cwd),
+                members: Vec::new(),
+                at: relay::now_ms(),
+                synthesis: None,
+                winner: None,
+                isolated: Some(isolate),
+            };
+            let mut errors: Vec<String> = Vec::new();
+            let base_confirm = confirmations();
+            for m in members_in {
+                let acc_id = string(m, "account");
+                let Some(acc) = ctx.accounts.iter().find(|a| a.id == acc_id).cloned() else {
+                    errors.push(format!("{acc_id}: Unknown account"));
+                    continue;
+                };
+                let access = if isolate {
+                    parse_access(m, "access").unwrap_or(config::Access::Ask)
+                } else {
+                    reads_access_enum(&acc)
+                };
+                let mut confirm = base_confirm.clone();
+                if let Some(mc) = m.get("confirm").and_then(Value::as_array) {
+                    confirm.extend(mc.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+                let spec = hub::StartSpec {
+                    account: acc.id.clone(),
+                    cwd: optional_string(m, "cwd")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| cwd.clone()),
+                    prompt: prompt.clone(),
+                    id: None,
+                    title: Some(title.clone()),
+                    model: optional_string(m, "model").map(str::to_owned),
+                    effort: optional_string(m, "effort").map(str::to_owned),
+                    access: Some(access),
+                    confirm,
+                    read_only: !isolate,
+                };
+                match spawn_and_start(ctx, spec, None, false).await {
+                    Ok(nu) => ens.members.push(nu),
+                    Err(e) => errors.push(format!("{}: {e}", acc.label)),
+                }
+            }
+            if ens.members.is_empty() {
+                return Err(ApiError::Invalid(errors.join("\n")));
+            }
+            relay::save_ensemble(ctx.db, &ens)?;
+            Ok(json!({"id": ens.id, "errors": errors}))
+        }
+        "synthesize" => {
+            let ens_id = id();
+            let mut ens = relay::list_ensembles(ctx.db)?
+                .into_iter()
+                .find(|e| e.id == ens_id)
+                .ok_or_else(|| ApiError::Invalid("Ensemble not found".into()))?;
+            let to_id = string(&params, "account");
+            let to_acc = ctx
+                .accounts
+                .iter()
+                .find(|a| a.id == to_id)
+                .cloned()
+                .ok_or_else(|| ApiError::Invalid("Unknown account".into()))?;
+            let mut parts = Vec::new();
+            let mut first_cwd = ens.project.clone();
+            let mut idx = 0usize;
+            for member_uid in &ens.members {
+                let Some(view) = ctx.hub.view(member_uid) else {
+                    continue;
+                };
+                let mcwd = view.get("cwd").and_then(Value::as_str).unwrap_or("");
+                if idx == 0 && !mcwd.is_empty() {
+                    first_cwd = mcwd.to_owned();
+                }
+                if !mcwd.is_empty() {
+                    if let Some(reason) = policy::can_brief(&to_acc, ctx.prefs, Path::new(mcwd)) {
+                        return Err(ApiError::Invalid(reason));
+                    }
+                }
+                let opened = ctx
+                    .hub
+                    .open(member_uid, true)
+                    .await
+                    .map_err(ApiError::from)?;
+                let items = extract_transcript_items(&opened);
+                let ans = relay::last_answer(&items);
+                let clipped: String = if ans.is_empty() {
+                    "(no answer)".to_string()
+                } else {
+                    ans.chars().take(14_000).collect()
+                };
+                let label = (b'A' + (idx % 26) as u8) as char;
+                idx += 1;
+                let extra = if ens.isolated == Some(true) && !mcwd.is_empty() {
+                    format!("\n(Its working copy: {mcwd})")
+                } else {
+                    String::new()
+                };
+                parts.push(format!("### Answer {label}\n{clipped}{extra}"));
+            }
+            let instruction = optional_string(&params, "instruction")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("\n\n{s}"))
+                .unwrap_or_default();
+            let prompt = format!(
+                "Several agents answered the same request independently. Compare the answers, check the points where they disagree against the files or by reasoning, and produce the best single answer.\n\n## Request\n{}\n\n{}\n\n## Your output\nThe final answer first. Then, briefly: where the answers disagreed and how you settled it, and anything that remains uncertain.{instruction}",
+                ens.prompt,
+                parts.join("\n\n")
+            );
+            let cwd = if ens.isolated == Some(true) {
+                ens.project.clone()
+            } else {
+                first_cwd
+            };
+            let spec = hub::StartSpec {
+                account: to_acc.id.clone(),
+                cwd,
+                prompt,
+                id: None,
+                title: Some(format!("Synthesis: {}", ens.title)),
+                model: optional_string(&params, "model").map(str::to_owned),
+                effort: optional_string(&params, "effort").map(str::to_owned),
+                access: Some(config::Access::Ask),
+                confirm: confirmations(),
+                read_only: true,
+            };
+            let nu = spawn_and_start(ctx, spec, None, false).await?;
+            ens.synthesis = Some(nu.clone());
+            relay::save_ensemble(ctx.db, &ens)?;
+            for m in &ens.members {
+                let _ = relay::insert_link(
+                    ctx.db,
+                    relay::LinkKind::Synthesis,
+                    m,
+                    &nu,
+                    relay::now_ms(),
+                    None,
+                );
+            }
+            Ok(json!(nu))
+        }
+        "fireTrigger" => {
+            let trig_id = id();
+            let mut trig = relay::list_triggers(ctx.db)?
+                .into_iter()
+                .find(|t| t.id == trig_id)
+                .ok_or_else(|| ApiError::Invalid("Trigger not found".into()))?;
+            if trig.state == relay::TriggerState::Fired {
+                return Ok(Value::Null);
+            }
+            relay::transition_fire(&mut trig, relay::now_ms());
+            relay::save_trigger(ctx.db, &trig)?;
+            let extra_confirm = confirmations();
+            let outcome: Result<Value, ApiError> = match trig.act.clone() {
+                relay::TriggerDo::Send { uid: target, text } => ctx
+                    .hub
+                    .send(
+                        &target,
+                        hub::SendSpec {
+                            text,
+                            images: Vec::new(),
+                            mode: hub::SendMode::Queue,
+                            confirm: extra_confirm,
+                        },
+                    )
+                    .await
+                    .map_err(Into::into),
+                relay::TriggerDo::Start { spec } => {
+                    let mut confirm = string_array(&spec, "confirm");
+                    confirm.extend(extra_confirm);
+                    let start_spec = hub::StartSpec {
+                        account: string(&spec, "account").to_owned(),
+                        cwd: optional_string(&spec, "cwd")
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| ctx.home.to_string_lossy().into_owned()),
+                        prompt: string(&spec, "prompt").to_owned(),
+                        id: optional_string(&spec, "id").map(str::to_owned),
+                        title: optional_string(&spec, "title").map(str::to_owned),
+                        model: optional_string(&spec, "model").map(str::to_owned),
+                        effort: optional_string(&spec, "effort").map(str::to_owned),
+                        access: parse_access(&spec, "access"),
+                        confirm,
+                        read_only: boolean(&spec, "readOnly"),
+                    };
+                    spawn_and_start(ctx, start_spec, None, false)
+                        .await
+                        .map(|nu| json!(nu))
+                }
+                relay::TriggerDo::Check {
+                    uid: target,
+                    mut spec,
+                } => {
+                    if !extra_confirm.is_empty() {
+                        let mut confirm = string_array(&spec, "confirm");
+                        confirm.extend(extra_confirm);
+                        if let Some(obj) = spec.as_object_mut() {
+                            obj.insert("confirm".into(), json!(confirm));
+                        }
+                    }
+                    do_crosscheck(ctx, &target, &spec)
+                        .await
+                        .map(|nu| json!(nu))
+                }
+            };
+            match outcome {
+                Ok(val) => Ok(val),
+                Err(e) => {
+                    relay::transition_fail(&mut trig, &e.to_string());
+                    let _ = relay::save_trigger(ctx.db, &trig);
+                    Err(e)
+                }
+            }
+        }
         "quit" => {
             let stay = boolean(&params, "stay");
             if !stay {
@@ -986,6 +1947,475 @@ pub async fn dispatch(
         }
         _ => Err(ApiError::unsupported(method)),
     }
+}
+
+/// Approximates `projectOf()` from `core/hub.ts`: the nearest directory with
+/// `.git`, `AGENTS.md` or `CLAUDE.md`, else the last path segment.
+fn project_of_cwd(cwd: &str) -> String {
+    if cwd.trim().is_empty() {
+        return String::new();
+    }
+    let mut dir = baton_env::expand(cwd);
+    loop {
+        if dir.join(".git").exists() || dir.join("AGENTS.md").exists() || dir.join("CLAUDE.md").exists() {
+            return dir.to_string_lossy().into_owned();
+        }
+        match dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => dir = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string()
+}
+
+fn parse_access(value: &Value, key: &str) -> Option<config::Access> {
+    match value.get(key).and_then(Value::as_str)? {
+        "plan" => Some(config::Access::Plan),
+        "ask" => Some(config::Access::Ask),
+        "edits" => Some(config::Access::Edits),
+        "auto" => Some(config::Access::Auto),
+        "full" => Some(config::Access::Full),
+        _ => None,
+    }
+}
+
+fn reads_access_enum(account: &config::Account) -> config::Access {
+    match relay::reads_access(
+        account.provider,
+        account.history.as_deref() == Some("opencode-db"),
+    ) {
+        "plan" => config::Access::Plan,
+        "auto" => config::Access::Auto,
+        _ => config::Access::Ask,
+    }
+}
+
+fn extract_transcript_items(opened: &Value) -> Vec<relay::TranscriptItem> {
+    opened
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| {
+                    // Normalize first so tool items missing optional fields still parse.
+                    let candidate = transcript::normalize_item(v)
+                        .unwrap_or_else(|| v.clone());
+                    serde_json::from_value::<relay::TranscriptItem>(candidate).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn spawn_and_start(
+    ctx: &ApiContext<'_>,
+    spec: hub::StartSpec,
+    session_id: Option<String>,
+    fork: bool,
+) -> Result<String, ApiError> {
+    let account = ctx
+        .accounts
+        .iter()
+        .find(|a| a.id == spec.account)
+        .cloned()
+        .ok_or_else(|| ApiError::Invalid("Unknown account".into()))?;
+    let expanded_cwd = baton_env::expand(&spec.cwd).to_string_lossy().into_owned();
+    let launch = drivers::DriverLaunch {
+        account,
+        cwd: expanded_cwd,
+        session_id,
+        model: spec.model.clone(),
+        effort: spec.effort.clone(),
+        access: spec.access.unwrap_or(config::Access::Ask),
+        read_only: spec.read_only,
+        fork,
+        mcp_config_path: None,
+    };
+    let driver = drivers::spawn_driver(launch, Arc::new(|_line| {}));
+    ctx.hub
+        .start_session(spec, driver)
+        .await
+        .map_err(ApiError::from)
+}
+
+/// Builds the hand-off brief of a session for a target account, matching
+/// `brief(uid, target)` in `core/relay.ts`.
+async fn session_brief(
+    ctx: &ApiContext<'_>,
+    uid: &str,
+    target: Option<&config::Account>,
+) -> Result<(String, Option<String>), ApiError> {
+    let row = ctx
+        .hub
+        .row(uid)
+        .ok_or_else(|| ApiError::Invalid("This session no longer exists".into()))?;
+    let view = ctx.hub.view(uid).unwrap_or(Value::Null);
+    let opened = ctx
+        .hub
+        .open(uid, false)
+        .await
+        .map_err(ApiError::from)?;
+    let items = extract_transcript_items(&opened);
+    let id = row
+        .data
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or(uid)
+        .to_owned();
+    let title = view
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let account_id = row
+        .data
+        .get("account")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let from = ctx
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .cloned()
+        .ok_or_else(|| ApiError::Invalid(format!("Unknown account: {account_id}")))?;
+    let model = row
+        .data
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let cwd = row
+        .data
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let first_prompt = row
+        .data
+        .get("firstPrompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let meta = relay::SessionMeta {
+        id: &id,
+        title: &title,
+        account_label: &from.label,
+        model: &model,
+        cwd: &cwd,
+        first_prompt: &first_prompt,
+    };
+    let changes = git::changes(&cwd);
+    let out = relay::brief(&meta, &items, &from, target, Some(&changes), None);
+    Ok((out.text, out.file))
+}
+
+async fn do_crosscheck(
+    ctx: &ApiContext<'_>,
+    src_uid: &str,
+    params: &Value,
+) -> Result<String, ApiError> {
+    let row = ctx
+        .hub
+        .row(src_uid)
+        .ok_or_else(|| ApiError::Invalid("This session no longer exists".into()))?;
+    let view = ctx.hub.view(src_uid).unwrap_or(Value::Null);
+    let to_id = string(params, "account");
+    let to_acc = ctx
+        .accounts
+        .iter()
+        .find(|a| a.id == to_id)
+        .cloned()
+        .ok_or_else(|| ApiError::Invalid("Unknown account".into()))?;
+    let cwd = row
+        .data
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(reason) = policy::can_brief(&to_acc, ctx.prefs, Path::new(&cwd)) {
+        return Err(ApiError::Invalid(reason));
+    }
+    let first_prompt = row
+        .data
+        .get("firstPrompt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut transcript_file = optional_string(params, "file").map(str::to_owned);
+    if transcript_file.is_none() {
+        let (_, file) = session_brief(ctx, src_uid, Some(&to_acc)).await?;
+        transcript_file = file;
+    }
+    let opened = ctx
+        .hub
+        .open(src_uid, false)
+        .await
+        .map_err(ApiError::from)?;
+    let items = extract_transcript_items(&opened);
+    let prompt = relay::build_crosscheck_prompt(
+        first_prompt,
+        &items,
+        optional_string(params, "focus"),
+        transcript_file.as_deref(),
+    );
+    let title = view
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(src_uid);
+    let spec = hub::StartSpec {
+        account: to_acc.id.clone(),
+        cwd,
+        prompt,
+        id: None,
+        title: Some(format!("Check: {title}")),
+        model: optional_string(params, "model").map(str::to_owned),
+        effort: optional_string(params, "effort").map(str::to_owned),
+        access: Some(reads_access_enum(&to_acc)),
+        confirm: string_array(params, "confirm"),
+        read_only: true,
+    };
+    let nu = spawn_and_start(ctx, spec, None, false).await?;
+    let _ = relay::insert_link(
+        ctx.db,
+        relay::LinkKind::Check,
+        src_uid,
+        &nu,
+        relay::now_ms(),
+        None,
+    );
+    Ok(nu)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ApiError> {
+    std::fs::create_dir_all(dst).map_err(|e| ApiError::Internal(format!("mkdir side dir: {e}")))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| ApiError::Internal(format!("read side dir: {e}")))?
+    {
+        let entry = entry.map_err(|e| ApiError::Internal(format!("side dir entry: {e}")))?;
+        let target = dst.join(entry.file_name());
+        if entry
+            .file_type()
+            .map_err(|e| ApiError::Internal(format!("side dir stat: {e}")))?
+            .is_dir()
+        {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .map_err(|e| ApiError::Internal(format!("copy side file: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn machine_id(m: &Value) -> String {
+    m.get("id")
+        .or_else(|| m.get("alias"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn find_machine(conn: &Connection, id: &str) -> Result<Value, ApiError> {
+    let list: Vec<Value> = db::kv_get(conn, "machines")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    list.into_iter()
+        .find(|m| {
+            m.get("id").and_then(Value::as_str) == Some(id)
+                || m.get("alias").and_then(Value::as_str) == Some(id)
+        })
+        .ok_or_else(|| ApiError::Invalid("Unknown machine".into()))
+}
+
+fn machine_place(m: &Value) -> Result<ssh::Place, ApiError> {
+    let id = machine_id(m);
+    if id.is_empty() {
+        return Err(ApiError::Invalid("Unknown machine".into()));
+    }
+    let name = m
+        .get("name")
+        .or_else(|| m.get("label"))
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_owned();
+    let kind = match m.get("kind").and_then(Value::as_str).unwrap_or("linux") {
+        "mac" => ssh::Kind::Mac,
+        "windows" => ssh::Kind::Windows,
+        "slurm" => ssh::Kind::Slurm,
+        _ => ssh::Kind::Linux,
+    };
+    let ssh_list = m
+        .get("ssh")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            m.get("alias")
+                .and_then(Value::as_str)
+                .map(|a| vec![a.to_owned()])
+        });
+    let closed = m
+        .get("closed")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    Ok(ssh::Place {
+        id,
+        name,
+        kind,
+        ssh: ssh_list,
+        socket: m.get("socket").and_then(Value::as_str).map(str::to_owned),
+        closed,
+    })
+}
+
+fn require_cluster(m: &Value) -> Result<ssh::Place, ApiError> {
+    let place = machine_place(m)?;
+    if place.kind != ssh::Kind::Slurm {
+        return Err(ApiError::Invalid("Only for cluster jobs".into()));
+    }
+    Ok(place)
+}
+
+fn valid_job_id(raw: &str) -> Result<&str, ApiError> {
+    if raw.is_empty()
+        || raw.len() > 80
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'[' | b']'))
+    {
+        return Err(ApiError::Invalid("Unknown job".into()));
+    }
+    Ok(raw)
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'%' | b'[' | b']' | b'-'))
+}
+
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn escape_scp_globs(s: &str) -> String {
+    let trimmed = s.strip_prefix("~/").unwrap_or(s);
+    let mut out = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        if matches!(c, '\\' | '[' | ']' | '*' | '?' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_size_header(out: &str) -> (u64, &str) {
+    if let Some(rest) = out.strip_prefix("@size:") {
+        if let Some((num, body)) = rest.split_once('\n') {
+            return (num.trim().parse::<u64>().unwrap_or(body.len() as u64), body);
+        }
+    }
+    (out.len() as u64, out)
+}
+
+fn strip_ansi_progress(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out.split('\n')
+        .map(|l| {
+            let l = l.strip_suffix('\r').unwrap_or(l);
+            l.rsplit('\r').next().unwrap_or(l)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn allocate_unique_download(dir: &Path, name: &str) -> Result<PathBuf, ApiError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let safe_name = if name.is_empty() { "file" } else { name };
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 && safe_name.len() - idx <= 9 => (&safe_name[..idx], &safe_name[idx..]),
+        _ => (safe_name, ""),
+    };
+    for i in 1..=500 {
+        let candidate = if i == 1 {
+            dir.join(safe_name)
+        } else {
+            dir.join(format!("{stem} {i}{ext}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ApiError::Internal(format!("Downloads write failed: {e}"))),
+        }
+    }
+    Err(ApiError::Internal(
+        "The Downloads folder cannot be written".into(),
+    ))
+}
+
+fn ssh_script(place: &ssh::Place, script: &str) -> Result<String, ApiError> {
+    use std::io::Write;
+    let alias = ssh::current_alias(place)
+        .ok_or_else(|| ApiError::Invalid("Machine has no SSH alias".into()))?;
+    let uid_num = unsafe { libc::geteuid() };
+    let mut args = ssh::options(place, uid_num);
+    args.push(alias);
+    args.push("/bin/sh -s".into());
+    let mut child = Command::new("/usr/bin/ssh")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ApiError::Internal(format!("{}: {e}", place.name)))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| ApiError::Internal(format!("{}: {e}", place.name)))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(ApiError::Internal(format!(
+            "{}: {}",
+            place.name,
+            ssh::reason(&err, false)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn safe_home_path(home: &Path, raw: &str) -> Result<PathBuf, ApiError> {
@@ -1286,25 +2716,178 @@ mod tests {
     #[tokio::test]
     async fn unsupported_and_unknown_methods_are_clear_and_distinct() {
         let mut f = Fixture::new();
-        assert_eq!(
-            call(&mut f, "start", json!({})).await.unwrap_err(),
-            ApiError::Unsupported {
-                method: "start".into()
-            }
-        );
+        assert!(UNSUPPORTED_METHODS.is_empty());
+        assert_eq!(IMPLEMENTED_METHODS.len(), API_METHODS.len());
         assert!(matches!(
             call(&mut f, "noSuchMethod", json!({})).await,
             Err(ApiError::UnknownMethod { .. })
         ));
-        for method in UNSUPPORTED_METHODS {
-            assert!(
-                matches!(
-                    call(&mut f, method, json!({})).await,
-                    Err(ApiError::Unsupported { .. })
-                ),
-                "{method}"
-            );
-        }
+    }
+
+    #[tokio::test]
+    async fn machine_rpc_validation_and_watch_roundtrip() {
+        let mut f = Fixture::new();
+        db::kv_set(
+            &f.db,
+            "machines",
+            &json!([
+                {"id": "laptop", "alias": "laptop", "name": "Laptop", "kind": "linux", "closed": ["secret"]},
+                {"id": "hpc", "alias": "hpc", "name": "HPC", "kind": "slurm"}
+            ]),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            call(&mut f, "machineJob", json!({"id": "missing", "job": "123"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "machineJob", json!({"id": "laptop", "job": "123"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "machineJob", json!({"id": "hpc", "job": "123;rm -rf /"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "machineFiles", json!({"id": "laptop", "path": "~/secret/data"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "machinePreview", json!({"id": "laptop", "path": "~/secret/a.txt"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "machineFetch", json!({"id": "laptop", "path": "~/secret/a.txt"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "machineScreen", json!({"id": "laptop"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "machineLogin", json!({"id": "laptop"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+
+        let watched = call(
+            &mut f,
+            "machineWatch",
+            json!({"id": "hpc", "job": "4242", "on": true, "name": "train"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(watched.as_array().unwrap().len(), 1);
+        assert_eq!(watched[0]["id"], "4242");
+
+        let unwatched = call(
+            &mut f,
+            "machineWatch",
+            json!({"id": "hpc", "job": "4242", "on": false}),
+        )
+        .await
+        .unwrap();
+        assert!(unwatched.as_array().unwrap().is_empty());
+
+        assert_eq!(strip_ansi_progress("\x1b[32mhi\x1b[0m\n10%\r50%\r100%\r\n"), "hi\n100%\n");
+        assert!(valid_host("100.64.0.1"));
+        assert!(!valid_host("bad host;rm"));
+    }
+
+    #[tokio::test]
+    async fn session_launch_and_relay_validation_errors() {
+        let mut f = Fixture::new();
+        assert!(matches!(
+            call(&mut f, "start", json!({"account": "nope"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "start", json!({})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "branch", json!({"uid": "missing:1"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "takeover", json!({"uid": "missing:1"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        let ok = call(&mut f, "takeover", json!({"uid": "pi:test"}))
+            .await
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert!(matches!(
+            call(
+                &mut f,
+                "handoff",
+                json!({"uid": "pi:test", "account": "pi", "mode": "bogus"})
+            )
+            .await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(
+                &mut f,
+                "handoff",
+                json!({"uid": "pi:test", "account": "pi", "mode": "move"})
+            )
+            .await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(
+                &mut f,
+                "crosscheck",
+                json!({"uid": "missing:1", "account": "pi"})
+            )
+            .await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "sendBack", json!({"uid": "pi:test"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "ensemble", json!({"prompt": "hi", "members": []})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(
+                &mut f,
+                "synthesize",
+                json!({"id": "missing", "account": "pi"})
+            )
+            .await,
+            Err(ApiError::Invalid(_))
+        ));
+        assert!(matches!(
+            call(&mut f, "fireTrigger", json!({"id": "missing"})).await,
+            Err(ApiError::Invalid(_))
+        ));
+        let already_fired = relay::Trigger {
+            id: "t-fired".into(),
+            when: relay::TriggerWhen::Time { at: 0.0 },
+            act: relay::TriggerDo::Send {
+                uid: "pi:test".into(),
+                text: "noop".into(),
+            },
+            state: relay::TriggerState::Fired,
+            at: 1,
+            fired_at: Some(1),
+            error: None,
+            label: "done".into(),
+            due_at: None,
+            go_on: None,
+            by: None,
+        };
+        relay::save_trigger(&f.db, &already_fired).unwrap();
+        assert_eq!(
+            call(&mut f, "fireTrigger", json!({"id": "t-fired"}))
+                .await
+                .unwrap(),
+            Value::Null
+        );
     }
 
     #[tokio::test]
@@ -1566,5 +3149,47 @@ mod tests {
         assert_eq!(day_string(0), "1970-01-01");
         assert_eq!(day_string(19_782), "2024-02-29");
         assert_eq!(project_name("/tmp/project"), "project");
+    }
+
+    #[test]
+    fn parse_access_reads_level_names_only() {
+        let params = json!({"access": "plan"});
+        assert_eq!(parse_access(&params, "access"), Some(config::Access::Plan));
+        assert_eq!(parse_access(&params, "missing"), None);
+        assert_eq!(
+            parse_access(&json!({"access": "nope"}), "access"),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_access_enum_follows_provider_and_history() {
+        let claude = config::default_accounts()
+            .into_iter()
+            .find(|a| a.id == "claude-1")
+            .unwrap();
+        assert_eq!(reads_access_enum(&claude), config::Access::Auto);
+        let codex = config::default_accounts()
+            .into_iter()
+            .find(|a| a.id == "openai-plus")
+            .unwrap();
+        assert_eq!(reads_access_enum(&codex), config::Access::Plan);
+    }
+
+    #[test]
+    fn extract_transcript_items_normalizes_canonical_items() {
+        let opened = json!({
+            "items": [
+                {"k":"user","id":"u1","ts":1,"text":"hi"},
+                {"k":"tool","id":"t1","ts":2,"name":"Bash","kind":"shell","title":"Run"},
+                {"k":"text","id":"a1","ts":3,"text":"answer"}
+            ]
+        });
+        let items = extract_transcript_items(&opened);
+        assert_eq!(items.len(), 3);
+        assert!(matches!(&items[0], relay::TranscriptItem::User { text, .. } if text == "hi"));
+        assert!(matches!(&items[1], relay::TranscriptItem::Tool { name, .. } if name == "Bash"));
+        assert!(matches!(&items[2], relay::TranscriptItem::Text { text, .. } if text == "answer"));
+        assert!(extract_transcript_items(&json!({})).is_empty());
     }
 }
