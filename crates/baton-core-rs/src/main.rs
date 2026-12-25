@@ -1,6 +1,10 @@
 #[allow(dead_code)]
 mod acp;
 #[allow(dead_code)]
+mod activity;
+#[allow(dead_code)]
+mod advice;
+#[allow(dead_code)]
 mod away;
 #[allow(dead_code)]
 mod claude_driver;
@@ -10,6 +14,8 @@ mod claude_parse;
 mod codex;
 #[allow(dead_code)]
 mod config;
+#[allow(dead_code)]
+mod db;
 #[allow(dead_code)]
 mod devices;
 #[allow(dead_code)]
@@ -26,9 +32,17 @@ mod machines;
 #[allow(dead_code)]
 mod mcp_door;
 #[allow(dead_code)]
+mod opencode_db;
+#[allow(dead_code)]
 mod pi_driver;
 #[allow(dead_code)]
 mod policy;
+#[allow(dead_code)]
+mod pty;
+#[allow(dead_code)]
+mod push;
+#[allow(dead_code)]
+mod quota;
 #[allow(dead_code)]
 mod relay;
 #[allow(dead_code)]
@@ -38,9 +52,17 @@ mod rpc_proc;
 #[allow(dead_code)]
 mod security;
 #[allow(dead_code)]
+mod server;
+#[allow(dead_code)]
 mod ssh;
 #[allow(dead_code)]
+mod systems;
+#[allow(dead_code)]
 mod tailnet;
+#[allow(dead_code)]
+mod tools;
+#[allow(dead_code)]
+mod transcript;
 
 use axum::{
     extract::{
