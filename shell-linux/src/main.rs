@@ -18,22 +18,28 @@ fn data_dir() -> PathBuf {
             return PathBuf::from(d);
         }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
         if xdg.starts_with('/') {
             return PathBuf::from(xdg).join("baton");
         }
     }
-    PathBuf::from(home).join(".local/share/baton")
+    env::home_dir().filter(|p| p.is_absolute()).expect("No absolute home directory").join(".local/share/baton")
 }
 
 fn read_core_url() -> Option<String> {
-    let raw = fs::read_to_string(data_dir().join("core.json")).ok()?;
+    let path = data_dir().join("core.json");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 16 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let port = v.get("port")?.as_u64()?;
     let token = v.get("token")?.as_str()?;
     let pid = v.get("pid").and_then(|x| x.as_i64())?;
-    if pid <= 0 || token.is_empty() {
+    if pid <= 0 || !(1..=65535).contains(&port) || token.is_empty()
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+    {
         return None;
     }
     // Check process is alive on Linux via /proc/<pid>
@@ -52,8 +58,7 @@ fn core_bin() -> PathBuf {
             }
         }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".local/bin/baton-core")
+    env::home_dir().filter(|p| p.is_absolute()).expect("No absolute home directory").join(".local/bin/baton-core")
 }
 
 fn ensure_core_url() -> Result<String, String> {
@@ -92,7 +97,26 @@ fn open_external(uri: &str) {
     }
 }
 
+fn window_title(raw: &str) -> String {
+    let clean: String = raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(160)
+        .collect();
+    match clean.trim() {
+        "" => "Baton".into(),
+        title => title.into(),
+    }
+}
+
+fn local_page(uri: &str, origin: &str) -> bool {
+    uri.strip_prefix(origin).is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+}
+
 fn build_ui(app: &Application) {
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
     let url = match ensure_core_url() {
         Ok(u) => u,
         Err(msg) => {
@@ -123,32 +147,34 @@ fn build_ui(app: &Application) {
     }
 
     // Route external links out to the user's browser; never navigate away from loopback core.
-    let allowed = origin.clone();
+    let allowed = origin;
     webview.connect_decide_policy(move |_view, decision, kind| {
         if kind == PolicyDecisionType::NavigationAction || kind == PolicyDecisionType::NewWindowAction {
-            if let Some(nav) = decision.downcast_ref::<NavigationPolicyDecision>() {
-                #[allow(deprecated)]
-                if let Some(req) = nav.request() {
-                    if let Some(uri) = req.uri() {
-                        let s = uri.as_str();
-                        if !s.starts_with(&allowed) && !s.starts_with("about:") && !s.starts_with("blob:") && !s.starts_with("data:") {
-                            decision.ignore();
-                            open_external(s);
-                            return true;
+            if let Some(action) = decision.downcast_ref::<NavigationPolicyDecision>()
+                .and_then(|nav| nav.navigation_action())
+            {
+                if let Some(uri) = action.request().and_then(|req| req.uri()) {
+                    if local_page(&uri, &allowed) {
+                        if kind == PolicyDecisionType::NavigationAction {
+                            return false;
                         }
+                    } else if action.is_user_gesture() && !uri.contains("?t=") {
+                        open_external(&uri);
                     }
                 }
             }
+            decision.ignore();
+            return true;
         }
         false
     });
 
-    // Update native window title when the app updates document.title.
-    let win_ref = window.clone();
+    // The core owns desktop notifications, including privacy and seen-state checks.
+    webview.connect_show_notification(|_, _| true);
+    let win_ref = window.downgrade();
     webview.connect_title_notify(move |view| {
-        if let Some(t) = view.title() {
-            let s = t.as_str().trim();
-            win_ref.set_title(if s.is_empty() { "Baton" } else { s });
+        if let Some(win) = win_ref.upgrade() {
+            win.set_title(&window_title(view.title().as_deref().unwrap_or_default()));
         }
     });
 
@@ -175,4 +201,25 @@ fn main() {
         .build();
     app.connect_activate(build_ui);
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_is_scoped_to_the_core_port() {
+        let origin = "http://127.0.0.1:1234";
+        assert!(local_page("http://127.0.0.1:1234/index.html", origin));
+        for other in ["http://127.0.0.1:12345/", "http://127.0.0.1:1234@example.org/", "data:text/html,", "blob:other"] {
+            assert!(!local_page(other, origin));
+        }
+    }
+
+    #[test]
+    fn title_is_bounded_and_single_line() {
+        assert_eq!(window_title(" \n\t "), "Baton");
+        assert_eq!(window_title("  Work\n\u{202e}space "), "Workspace");
+        assert_eq!(window_title(&"א".repeat(200)).chars().count(), 160);
+    }
 }

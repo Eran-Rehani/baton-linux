@@ -1,3 +1,23 @@
+#[allow(dead_code)]
+mod claude_parse;
+#[allow(dead_code)]
+mod config;
+#[allow(dead_code)]
+mod devices;
+#[allow(dead_code)]
+#[path = "env.rs"]
+mod baton_env;
+#[allow(dead_code)]
+mod git;
+#[allow(dead_code)]
+mod insights;
+#[allow(dead_code)]
+mod policy;
+#[allow(dead_code)]
+mod ssh;
+#[allow(dead_code)]
+mod tailnet;
+
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -14,6 +34,9 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
+use std::process::Stdio;
+use std::time::Duration;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
@@ -52,8 +75,8 @@ fn authorized(state: &AppState, headers: &HeaderMap, query: &HashMap<String, Str
     if !host_ok {
         return false;
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if origin != format!("http://127.0.0.1:{}", state.port) {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if origin.as_bytes() != format!("http://127.0.0.1:{}", state.port).as_bytes() {
             return false;
         }
     }
@@ -64,7 +87,7 @@ fn authorized(state: &AppState, headers: &HeaderMap, query: &HashMap<String, Str
         .map(String::from)
         .or_else(|| extract_cookie_token(headers))
         .unwrap_or_default();
-    eq_ct(&given, &state.token)
+    !given.is_empty() && eq_ct(&given, &state.token)
 }
 
 fn mime_for(path: &FsPath) -> &'static str {
@@ -86,7 +109,8 @@ fn safe_join(root: &FsPath, rel: &str) -> Option<PathBuf> {
         return None;
     }
     let full = root.join(p);
-    full.is_file().then_some(full)
+    let file = full.canonicalize().ok()?;
+    (file.starts_with(root.canonicalize().ok()?) && file.is_file()).then_some(file)
 }
 
 fn open_ro(db_path: &FsPath) -> Option<Connection> {
@@ -98,7 +122,7 @@ fn open_ro(db_path: &FsPath) -> Option<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    conn.busy_timeout(Duration::from_secs(2)).ok()?;
     Some(conn)
 }
 
@@ -152,13 +176,17 @@ fn list_sessions(conn: &Connection, limit: usize) -> Vec<Value> {
 }
 
 fn sanitize_fts_query(raw: &str) -> String {
-    raw.split_whitespace()
+    raw.split(|c: char| c.is_whitespace() || c == '\0')
+        .filter(|tok| !tok.is_empty())
         .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 fn search_fts(conn: &Connection, query: &str, limit: usize) -> Vec<Value> {
+    if query.len() > 16_384 {
+        return Vec::new();
+    }
     let q = sanitize_fts_query(query);
     if q.is_empty() {
         return Vec::new();
@@ -281,7 +309,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     Some(conn) => (list_sessions(&conn, 500), usage_summary(&conn)),
                     None => (Vec::new(), json!({ "total": 0, "byAccount": {} })),
                 };
-                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let home = env::var("HOME").unwrap_or_default();
                 json!({
                     "id": id,
                     "r": {
@@ -302,14 +330,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 json!({ "id": id, "r": hits })
             }
             "systems" => {
-                let home = env::var("HOME").unwrap_or_else(|_| "/".into());
-                let out = std::process::Command::new("baton-sys")
-                    .args(["system-status", &home])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-                    .unwrap_or_else(|| json!([]));
+                let out = systems().await.unwrap_or_else(|| json!([]));
                 json!({ "id": id, "r": out })
             }
             _ => json!({ "id": id, "e": format!("Method '{method}' not yet migrated to baton-core-rs") }),
@@ -320,19 +341,72 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     }
 }
 
+fn trusted_sys(sibling: &FsPath, home: &FsPath) -> Option<PathBuf> {
+    // Same install locations and file checks as core/util.ts trustedHelper.
+    // SAFETY: geteuid has no preconditions and takes no pointers.
+    let uid = unsafe { libc::geteuid() };
+    [sibling.join("baton-sys"), home.join(".local/bin/baton-sys")]
+        .into_iter()
+        .find(|path| {
+            path.is_absolute() && path.symlink_metadata().is_ok_and(|m| {
+                m.is_file() && m.uid() == uid && m.mode() & 0o022 == 0 && m.mode() & 0o100 != 0
+            })
+        })
+}
+
+async fn systems() -> Option<Value> {
+    let exe = env::current_exe().ok()?;
+    let home = PathBuf::from(env::var_os("HOME")?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let bin = trusted_sys(exe.parent()?, &home)?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env_clear().arg("system-status").arg(home)
+        .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_monitors(&output.stdout)
+}
+
+fn parse_monitors(raw: &[u8]) -> Option<Value> {
+    let monitors: Value = serde_json::from_slice(raw).ok()?;
+    let rows = monitors.as_array()?;
+    if !rows.iter().all(|m| {
+        matches!(m["id"].as_str(), Some("mem" | "disk" | "power"))
+            && matches!(m["state"].as_str(), Some("ok" | "warn" | "bad" | "info"))
+            && ["group", "label", "value"].iter().all(|k| m[*k].is_string())
+    }) {
+        return None;
+    }
+    Some(monitors)
+}
+
+fn bar(pid: Option<u32>, total: i64) -> Value {
+    let (text, state, status) = match pid {
+        Some(pid) => (format!("Baton {total}"), "ok", format!("pid {pid}")),
+        None => ("Baton off".into(), "off", "stopped".into()),
+    };
+    json!({
+        "text": text, "class": state,
+        "tooltip": format!("Baton ({status})\n{total} indexed sessions")
+    })
+}
+
 fn data_dir() -> PathBuf {
     if let Ok(d) = env::var("BATON_DATA") {
         if !d.is_empty() {
             return PathBuf::from(d);
         }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
         if xdg.starts_with('/') {
             return PathBuf::from(xdg).join("baton");
         }
     }
-    PathBuf::from(home).join(".local/share/baton")
+    env::home_dir().filter(|p| p.is_absolute()).expect("No absolute home directory").join(".local/share/baton")
 }
 
 fn find_ui_dir() -> PathBuf {
@@ -341,9 +415,8 @@ fn find_ui_dir() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     for cand in [
-        PathBuf::from(&home).join(".local/share/baton/ui"),
+        data_dir().join("ui"),
         PathBuf::from("dist/ui"),
     ] {
         if cand.is_dir() {
@@ -354,42 +427,34 @@ fn find_ui_dir() -> PathBuf {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
-            return;
+            return Ok(());
         }
         Some("bar") => {
             let as_json = args.iter().any(|a| a == "--json");
             let dir = data_dir();
             let db = dir.join("baton.db");
-            let core_raw = fs::read_to_string(dir.join("core.json")).unwrap_or_default();
-            let core: Value = serde_json::from_str(&core_raw).unwrap_or(Value::Null);
-            let pid = core.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
-            let alive = pid > 0 && FsPath::new(&format!("/proc/{pid}")).exists();
+            // Invalid or stale metadata means the core is offline.
+            let pid = fs::File::open(dir.join("core.json")).ok()
+                .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file).ok())
+                .and_then(|core| core.get("pid")?.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|p| *p > 0 && FsPath::new(&format!("/proc/{p}")).is_dir());
             let sum = open_ro(&db)
                 .map(|c| usage_summary(&c))
                 .unwrap_or_else(|| json!({ "total": 0, "byAccount": {} }));
             let total = sum.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-            let state = if alive { "ok" } else { "off" };
-            let text = if alive {
-                format!("Baton {total}")
-            } else {
-                "Baton off".to_string()
-            };
+            let output = bar(pid, total);
             if as_json {
-                let tooltip = format!(
-                    "Baton ({})\n{} indexed sessions",
-                    if alive { format!("pid {pid}") } else { "stopped".into() },
-                    total
-                );
-                println!("{}", json!({ "text": text, "tooltip": tooltip, "class": state }));
+                println!("{output}");
             } else {
-                println!("{text}");
+                println!("{}", output["text"].as_str().unwrap_or("Baton off"));
             }
-            return;
+            return Ok(());
         }
         Some("summary") => {
             let db = data_dir().join("baton.db");
@@ -397,7 +462,7 @@ async fn main() {
                 .map(|c| usage_summary(&c))
                 .unwrap_or_else(|| json!({ "total": 0, "byAccount": {} }));
             println!("{out}");
-            return;
+            return Ok(());
         }
         Some("search") => {
             let q = args[1..].join(" ");
@@ -406,20 +471,23 @@ async fn main() {
                 .map(|c| search_fts(&c, &q, 20))
                 .unwrap_or_default();
             println!("{}", serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()));
-            return;
+            return Ok(());
         }
         _ => {}
     }
-    let port: u16 = env::var("BATON_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let token = env::var("BATON_TOKEN").unwrap_or_else(|_| {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        format!("rs{n:x}")
-    });
+    let port = env::var("BATON_PORT").ok().filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u16>().map_err(|_| std::io::Error::other("Invalid BATON_PORT")))
+        .transpose()?.unwrap_or(0);
+    let token = if let Some(token) = env::var("BATON_TOKEN").ok().filter(|s| !s.is_empty()) {
+        token
+    } else {
+        let mut bytes = [0u8; 32];
+        getrandom::getrandom(&mut bytes).map_err(|_| std::io::Error::other("OS randomness unavailable"))?;
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    };
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
-        .await
-        .expect("bind loopback");
-    let bound_port = listener.local_addr().expect("local_addr").port();
+        .await?;
+    let bound_port = listener.local_addr()?.port();
     let state = Arc::new(AppState {
         token,
         ui_dir: find_ui_dir(),
@@ -436,7 +504,6 @@ async fn main() {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
-        .expect("serve");
 }
 
 #[cfg(test)]
@@ -485,5 +552,57 @@ mod tests {
         let list = list_sessions(&conn, 10);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["project"], "proj");
+    }
+
+    #[test]
+    fn bar_distinguishes_stopped_and_running() {
+        assert_eq!(bar(None, 3), json!({
+            "text": "Baton off", "class": "off", "tooltip": "Baton (stopped)\n3 indexed sessions"
+        }));
+        assert_eq!(bar(Some(42), 0), json!({
+            "text": "Baton 0", "class": "ok", "tooltip": "Baton (pid 42)\n0 indexed sessions"
+        }));
+    }
+
+    #[test]
+    fn systems_requires_well_formed_monitor_rows() {
+        let rows = json!([{"id":"mem","state":"info","group":"This Machine","label":"Available","value":"Unknown"}]);
+        assert_eq!(parse_monitors(rows.to_string().as_bytes()), Some(rows));
+        for bad in [b"[".as_slice(), br#"{}"#, br#"[null]"#, br#"[{"id":"disk","state":"ok"}]"#] {
+            assert_eq!(parse_monitors(bad), None);
+        }
+    }
+
+    #[test]
+    fn systems_only_selects_private_executable_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = env::temp_dir().join(format!("baton-sys-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let local = dir.join(".local/bin");
+        fs::create_dir_all(&local).unwrap();
+        let bin = local.join("baton-sys");
+        fs::write(&bin, []).unwrap();
+        let sibling = dir.join("baton-sys");
+        symlink(&bin, &sibling).unwrap();
+        for mode in [0o600, 0o777, 0o775] {
+            fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(trusted_sys(&dir, &dir), None);
+        }
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(trusted_sys(&dir, &dir), Some(bin));
+        fs::remove_file(&sibling).unwrap();
+        fs::copy(local.join("baton-sys"), &sibling).unwrap();
+        assert_eq!(trusted_sys(&dir, &dir), Some(sibling));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fts_terms_are_literals() {
+        assert_eq!(sanitize_fts_query("  \n "), "");
+        assert_eq!(sanitize_fts_query("a\0OR  b"), r#""a" "OR" "b""#);
+        assert_eq!(sanitize_fts_query("a\"b *"), r#""a""b" "*""#);
+        let db = mem_db();
+        assert!(search_fts(&db, "rust OR missing", 10).is_empty());
+        assert_eq!(search_fts(&db, "rust\0fts5", 10).len(), 1);
     }
 }

@@ -109,6 +109,8 @@ class ApprovalReceiver : BroadcastReceiver() {
                         "Tap to open and retry over Tailscale.",
                     )
                 }
+            } catch (_: Exception) {
+                NotificationHelper.show(context, uid, askId, "Baton: action failed", "Open Baton to retry.")
             } finally {
                 pending.finish()
             }

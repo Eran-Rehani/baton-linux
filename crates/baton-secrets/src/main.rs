@@ -41,7 +41,7 @@ fn attrs(id: &str) -> HashMap<&'static str, &str> {
 }
 
 fn read_secret_stdin() -> Result<Zeroizing<Vec<u8>>, &'static str> {
-    let mut buf = Vec::new();
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_SECRET_BYTES + 1));
     if io::stdin()
         .take((MAX_SECRET_BYTES + 1) as u64)
         .read_to_end(&mut buf)
@@ -52,7 +52,7 @@ fn read_secret_stdin() -> Result<Zeroizing<Vec<u8>>, &'static str> {
     if buf.len() > MAX_SECRET_BYTES {
         return Err("secret exceeds maximum allowed size");
     }
-    Ok(Zeroizing::new(buf))
+    Ok(buf)
 }
 
 async fn find_all_matching<'a>(
@@ -68,21 +68,28 @@ async fn find_all_matching<'a>(
     Ok(found)
 }
 
+fn unique<T>(mut items: Vec<T>) -> Result<Option<T>, &'static str> {
+    if items.len() > 1 {
+        return Err("duplicate keyring entries found for account");
+    }
+    Ok(items.pop())
+}
+
+async fn unlock(item: &secret_service::Item<'_>) -> Result<(), &'static str> {
+    if item.is_locked().await.map_err(|_| "keyring item lock check failed")? {
+        item.unlock().await.map_err(|_| "keyring item could not be unlocked")?;
+    }
+    Ok(())
+}
+
 async fn cmd_get(id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, &'static str> {
     let ss = SecretService::connect(EncryptionType::Dh)
         .await
         .map_err(|_| "system keyring unavailable")?;
-    let items = find_all_matching(&ss, id).await?;
-    if items.is_empty() {
+    let Some(item) = unique(find_all_matching(&ss, id).await?)? else {
         return Ok(None);
-    }
-    if items.len() > 1 {
-        return Err("duplicate keyring entries found for account");
-    }
-    let item = &items[0];
-    if item.is_locked().await.map_err(|_| "keyring item lock check failed")? {
-        item.unlock().await.map_err(|_| "keyring item could not be unlocked")?;
-    }
+    };
+    unlock(&item).await?;
     let secret = item.get_secret().await.map_err(|_| "keyring item read failed")?;
     Ok(Some(Zeroizing::new(secret)))
 }
@@ -91,20 +98,33 @@ async fn cmd_set(id: &str, value: Zeroizing<Vec<u8>>) -> Result<(), &'static str
     let ss = SecretService::connect(EncryptionType::Dh)
         .await
         .map_err(|_| "system keyring unavailable")?;
-    let collection = ss
-        .get_default_collection()
-        .await
-        .map_err(|_| "system keyring default collection unavailable")?;
-    if collection.is_locked().await.map_err(|_| "system keyring lock check failed")? {
-        collection.unlock().await.map_err(|_| "system keyring could not be unlocked")?;
+    // Search all collections, including locked ones. Update only the exact item we found.
+    let path = if let Some(item) = unique(find_all_matching(&ss, id).await?)? {
+        unlock(&item).await?;
+        item.set_secret(&value, "text/plain").await.map_err(|_| "system keyring update failed")?;
+        item.item_path
+    } else {
+        let collection = ss
+            .get_default_collection()
+            .await
+            .map_err(|_| "system keyring default collection unavailable")?;
+        if collection.is_locked().await.map_err(|_| "system keyring lock check failed")? {
+            collection.unlock().await.map_err(|_| "system keyring could not be unlocked")?;
+        }
+        collection
+            .create_item(LABEL, attrs(id), &value, false, "text/plain")
+            .await
+            .map_err(|_| "system keyring rejected login")?
+            .item_path
+    };
+    let saved = unique(find_all_matching(&ss, id).await?)?
+        .ok_or("keyring entry missing after write")?;
+    if saved.item_path != path {
+        return Err("keyring entry changed during write");
     }
-    let created = collection
-        .create_item(LABEL, attrs(id), &value, true, "text/plain")
-        .await
-        .map_err(|_| "system keyring rejected login")?;
     // Verify exact read-back so silent truncation can never succeed.
     let read_back = Zeroizing::new(
-        created
+        saved
             .get_secret()
             .await
             .map_err(|_| "system keyring read-back failed")?,
@@ -119,11 +139,8 @@ async fn cmd_drop(id: &str) -> Result<(), &'static str> {
     let ss = SecretService::connect(EncryptionType::Dh)
         .await
         .map_err(|_| "system keyring unavailable")?;
-    let items = find_all_matching(&ss, id).await?;
-    for item in items {
-        if item.is_locked().await.map_err(|_| "keyring item lock check failed")? {
-            item.unlock().await.map_err(|_| "keyring item could not be unlocked")?;
-        }
+    if let Some(item) = unique(find_all_matching(&ss, id).await?)? {
+        unlock(&item).await?;
         item.delete().await.map_err(|_| "system keyring delete failed")?;
     }
     // Confirm absence across all collections after deletion.
@@ -206,5 +223,12 @@ mod tests {
         assert!(!valid_id("conn_1-abc.short.0"));
         assert!(!valid_id("conn_1-abc.deadbeef1234.1000"));
         assert!(!valid_id(&"a".repeat(61)));
+    }
+
+    #[test]
+    fn ambiguous_entries_fail_before_mutation() {
+        assert_eq!(unique(Vec::<usize>::new()), Ok(None));
+        assert_eq!(unique(vec![1]), Ok(Some(1)));
+        assert!(unique(vec![1, 2]).is_err());
     }
 }

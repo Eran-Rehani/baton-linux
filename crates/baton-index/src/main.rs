@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{Write, BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
@@ -133,6 +133,9 @@ fn push_text(texts: &mut Vec<IndexedText>, item: IndexedText) {
 
 /// Read JSONL records from a regular file (verified on opened descriptor) with bounded line size.
 fn read_records(path: &Path) -> Option<(Vec<Value>, i64)> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
     let f = File::open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
@@ -148,14 +151,9 @@ fn read_records(path: &Path) -> Option<(Vec<Value>, i64)> {
             break;
         }
         if line.len() > MAX_LINE_BYTES {
-            let mut sink = [0u8; 4096];
-            loop {
-                match reader.read(&mut sink) {
-                    Ok(0) => break,
-                    Ok(k) if sink[..k].contains(&b'\n') => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
+            // Consume only the rest of this record. A block read can swallow the next turn.
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n').ok()?;
             }
             continue;
         }
@@ -165,7 +163,7 @@ fn read_records(path: &Path) -> Option<(Vec<Value>, i64)> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(o) = serde_json::from_str::<Value>(trimmed) {
+        if let Ok(o @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
             records.push(o);
         }
     }
@@ -337,10 +335,10 @@ fn parse_pi_records(path: &Path, records: &[Value], mtime: i64) -> Option<Sessio
                             }
                         }
                         if let Some(u) = m.get("usage") {
-                            tok_in += u.get("input").or_else(|| u.get("inputTokens")).and_then(|x| x.as_u64()).unwrap_or(0);
-                            tok_out += u.get("output").or_else(|| u.get("outputTokens")).and_then(|x| x.as_u64()).unwrap_or(0);
-                            tok_cache_r += u.get("cacheRead").or_else(|| u.get("cacheReadTokens")).and_then(|x| x.as_u64()).unwrap_or(0);
-                            tok_cache_w += u.get("cacheWrite").or_else(|| u.get("cacheWriteTokens")).and_then(|x| x.as_u64()).unwrap_or(0);
+                            tok_in = tok_in.saturating_add(u.get("input").or_else(|| u.get("inputTokens")).and_then(|x| x.as_u64()).unwrap_or(0));
+                            tok_out = tok_out.saturating_add(u.get("output").or_else(|| u.get("outputTokens")).and_then(|x| x.as_u64()).unwrap_or(0));
+                            tok_cache_r = tok_cache_r.saturating_add(u.get("cacheRead").or_else(|| u.get("cacheReadTokens")).and_then(|x| x.as_u64()).unwrap_or(0));
+                            tok_cache_w = tok_cache_w.saturating_add(u.get("cacheWrite").or_else(|| u.get("cacheWriteTokens")).and_then(|x| x.as_u64()).unwrap_or(0));
                             let c = u
                                 .get("cost")
                                 .and_then(|x| x.as_f64().or_else(|| x.get("total").and_then(|t| t.as_f64())));
@@ -473,10 +471,10 @@ fn parse_claude_records(path: &Path, records: &[Value], mtime: i64) -> Option<Se
                         }
                     }
                     if let Some(u) = msg.get("usage") {
-                        tok_in += u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                        tok_out += u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                        tok_cache_r += u.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                        tok_cache_w += u.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                        tok_in = tok_in.saturating_add(u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0));
+                        tok_out = tok_out.saturating_add(u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0));
+                        tok_cache_r = tok_cache_r.saturating_add(u.get("cache_read_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0));
+                        tok_cache_w = tok_cache_w.saturating_add(u.get("cache_creation_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0));
                     }
                 }
             }
@@ -506,54 +504,53 @@ fn parse_claude_records(path: &Path, records: &[Value], mtime: i64) -> Option<Se
     })
 }
 
-fn scan_dir(dir: &Path, kind: &str) {
-    if !dir.exists() {
-        return;
+fn scan_dir(dir: &Path, kind: &str) -> std::io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && kind != "pi" => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Err(std::io::ErrorKind::InvalidInput.into()),
+        Ok(_) => {}
     }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return;
-    };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return;
-    }
+    let mut stdout = std::io::stdout().lock();
     for entry in WalkDir::new(dir).follow_root_links(false).follow_links(false).into_iter() {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry.map_err(std::io::Error::other)?;
         if entry.file_type().is_file() && entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            let Some((records, mtime)) = read_records(entry.path()) else {
-                continue;
-            };
+            let (records, mtime) = read_records(entry.path()).ok_or(std::io::ErrorKind::InvalidData)?;
             let summary = match kind {
                 "pi" => parse_pi_records(entry.path(), &records, mtime),
                 "claude" => parse_claude_records(entry.path(), &records, mtime),
                 _ => None,
             };
+            if kind == "pi" && summary.is_none() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
             if let Some(s) = summary {
-                if let Ok(json) = serde_json::to_string(&s) {
-                    println!("{json}");
-                }
+                serde_json::to_writer(&mut stdout, &s)?;
+                writeln!(stdout)?;
             }
         }
     }
+    stdout.flush()
 }
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("scan-pi") => {
-            let dir = args.get(1).map(|s| Path::new(s).to_path_buf()).unwrap_or_else(|| {
-                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                Path::new(&home).join(".pi/agent/sessions")
-            });
-            scan_dir(&dir, "pi");
-        }
-        Some("scan-claude") => {
-            let dir = args.get(1).map(|s| Path::new(s).to_path_buf()).unwrap_or_else(|| {
-                let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                Path::new(&home).join(".claude/projects")
-            });
-            scan_dir(&dir, "claude");
+        Some(cmd @ ("scan-pi" | "scan-claude")) => {
+            let (kind, subdir) = if cmd == "scan-pi" {
+                ("pi", ".pi/agent/sessions")
+            } else {
+                ("claude", ".claude/projects")
+            };
+            let dir = match args.get(1) {
+                Some(dir) => Path::new(dir).to_path_buf(),
+                None => {
+                    let home = env::var_os("HOME").filter(|h| Path::new(h).is_absolute())
+                        .ok_or(std::io::ErrorKind::InvalidInput)?;
+                    Path::new(&home).join(subdir)
+                }
+            };
+            scan_dir(&dir, kind)?;
         }
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
@@ -563,6 +560,7 @@ fn main() {
             std::process::exit(2);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -610,5 +608,27 @@ mod tests {
         assert_eq!(s.tools, 1);
         assert_eq!(s.tok_in, 100);
         assert_eq!(s.tok_out, 50);
+    }
+
+    #[test]
+    fn invalid_usage_cannot_overflow_session_totals() {
+        let records = vec![
+            serde_json::json!({"type":"session","id":"test"}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","usage":{"input":u64::MAX}}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","usage":{"input":10}}}),
+        ];
+        let summary = parse_pi_records(Path::new("test.jsonl"), &records, 0).unwrap();
+        assert_eq!(summary.tok_in, u64::MAX);
+    }
+
+    #[test]
+    fn oversized_record_preserves_next_line() {
+        let path = env::temp_dir().join(format!("baton-index-{}.jsonl", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(&vec![b'x'; MAX_LINE_BYTES + 5]).unwrap();
+        file.write_all(b"\n{\"id\":2}\n").unwrap();
+        let (records, _) = read_records(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(records, vec![serde_json::json!({"id": 2})]);
     }
 }

@@ -6,7 +6,7 @@ import { emit } from "./hub.ts";
 import { quotas } from "./quota.ts";
 import type { Monitor } from "./types.ts";
 import { IS_LINUX } from "./platform.ts";
-import { HOME, clip, log, now, run, shared, trustedHelper } from "./util.ts";
+import { HOME, agentEnv, clip, log, now, run, shared, trustedHelper } from "./util.ts";
 
 const WB = join(HOME, "workspace"),
   INF = join(WB, "automation");
@@ -69,23 +69,31 @@ const linux: M = async () => {
   const helper = trustedHelper("baton-sys");
   if (helper) {
     const r = await run([helper, "system-status", HOME], { timeout: 4000 });
-    if (r.code === 0) {
+    if (r.code === 0 && !r.cut && !r.timedOut) {
       try {
         const parsed = JSON.parse(r.out);
-        if (Array.isArray(parsed) && parsed.length) return parsed as Monitor[];
+        if (
+          Array.isArray(parsed) &&
+          parsed.length &&
+          parsed.every((m) =>
+            m && ["disk", "mem", "power"].includes(m.id) &&
+            ["ok", "warn", "bad", "info"].includes(m.state) &&
+            typeof m.group === "string" && typeof m.label === "string" && typeof m.value === "string"
+          )
+        ) return parsed as Monitor[];
       } catch {}
     }
   }
   const [df, memText, psiText] = await Promise.all([
-    run(["/usr/bin/df", "-Pk", "--", HOME], { env: { ...process.env, LC_ALL: "C" } as any, timeout: 4000 }),
+    run(["/usr/bin/df", "-Pk", "--", HOME], { env: agentEnv({ LC_ALL: "C" }), timeout: 4000 }),
     Promise.resolve(text("/proc/meminfo", 8000)),
     Promise.resolve(text("/proc/pressure/memory", 1000)),
   ]);
-  const kb = Number(df.out.split("\n")[1]?.trim().split(/\s+/)[3]);
+  const kb = df.code === 0 ? Number(df.out.split("\n")[1]?.trim().split(/\s+/)[3]) : NaN;
   const free = Number.isFinite(kb) && kb >= 0 ? Math.floor(kb / 1_048_576) : null;
   const totalKb = Number(memText?.match(/^MemTotal:\s+(\d+)/m)?.[1]);
   const availKb = Number(memText?.match(/^MemAvailable:\s+(\d+)/m)?.[1]);
-  const availPct = Number.isFinite(totalKb) && totalKb > 0 && Number.isFinite(availKb) ? Math.round((availKb / totalKb) * 100) : null;
+  const availPct = Number.isFinite(totalKb) && totalKb > 0 && Number.isFinite(availKb) && availKb <= totalKb ? Math.round((availKb / totalKb) * 100) : null;
   const some10 = Number(psiText?.match(/^some .*avg10=([\d.]+)/m)?.[1]);
   const full10 = Number(psiText?.match(/^full .*avg10=([\d.]+)/m)?.[1]);
   const memState: Monitor["state"] =
@@ -104,8 +112,10 @@ const linux: M = async () => {
     const supplies = require("node:fs").readdirSync("/sys/class/power_supply") as string[];
     const ac = supplies.find((n) => /^(AC|ACAD|ADP)/i.test(n));
     const bat = supplies.find((n) => /^BAT/i.test(n));
-    const onAc = ac ? text(`/sys/class/power_supply/${ac}/online`, 16)?.trim() === "1" : null;
-    const pct = bat ? text(`/sys/class/power_supply/${bat}/capacity`, 16)?.trim() : null;
+    const online = ac ? text(`/sys/class/power_supply/${ac}/online`, 16)?.trim() : null;
+    const onAc = online === "1" ? true : online === "0" ? false : null;
+    const raw = bat ? text(`/sys/class/power_supply/${bat}/capacity`, 16)?.trim() : null;
+    const pct = raw && /^\d{1,3}$/.test(raw) && Number(raw) <= 100 ? raw : null;
     if (onAc !== null || pct !== null)
       power = {
         id: "power",

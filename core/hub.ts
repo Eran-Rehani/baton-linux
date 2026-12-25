@@ -237,7 +237,7 @@ export function view(uid: string): Session | null {
     cost: r.cost,
     ctxUsed: i.ctxUsed ?? r.ctxUsed ?? 0,
     ctxMax: i.ctxMax || r.ctxMax || 0,
-    origin: c.baton ? "baton" : AUTOMATED.has(r.origin) ? "automated" : r.origin || "",
+    origin: r.origin === "import" ? "import" : c.baton ? "baton" : AUTOMATED.has(r.origin) ? "automated" : r.origin || "",
     parent: r.parent,
     path: r.path,
     pinned: !!m?.pinned,
@@ -740,7 +740,12 @@ async function ensure(uid: string, confirm: string[] = []): Promise<Driver> {
       const r = rows.get(uid),
         a = account(r.account)!,
         c = conf(uid),
-        v = check({ account: a.id, cwd: r.cwd, model: effective(a, c.model || r.model), confirm: [...confirm, `folder:${a.id}|${r.cwd}`] });
+        v = check({
+          account: a.id,
+          cwd: r.cwd,
+          model: effective(a, c.model || r.model),
+          confirm: r.origin === "import" ? confirm : [...confirm, `folder:${a.id}|${r.cwd}`],
+        });
       if (!v.ok && !v.confirm) throw new Refused(v);
       // In another folder it would be another session, with other files around it.
       if (!existsSync(r.cwd)) throw new Error("The folder of this session no longer exists");
@@ -937,7 +942,7 @@ export async function configure(uid: string, c: { model?: string; effort?: strin
   const r = rows.get(uid),
     l = L(uid);
   if (c.model) {
-    const v = check({ account: r.account, cwd: r.cwd, model: c.model, confirm: [...(c.confirm || []), `folder:${r.account}|${r.cwd}`] });
+    const v = check({ account: r.account, cwd: r.cwd, model: c.model, confirm: r.origin === "import" ? c.confirm : [...(c.confirm || []), `folder:${r.account}|${r.cwd}`] });
     if (!v.ok) throw new Refused(v);
   }
   const { confirm, ...k } = c;
@@ -974,7 +979,7 @@ function trusted(cwd: string) {
   if (within(cwd, join(DATA, "worktrees"))) return true;
   for (let d = cwd; d.length > 1 && d !== HOME; d = dirname(d)) {
     if (prefs.policyOk["trust:" + d]) return true;
-    for (const r of rows.values()) if (!AUTOMATED.has(r.origin) && (r.cwd === d || real(r.cwd) === d)) return true;
+    for (const r of rows.values()) if (r.origin !== "import" && !AUTOMATED.has(r.origin) && (r.cwd === d || real(r.cwd) === d)) return true;
   }
   return false;
 }
@@ -1180,8 +1185,8 @@ export async function branch(uid: string, prompt = "", over: Partial<StartSpec> 
       title: `${s.title} (branch)`,
       readOnly: c.readOnly,
       addDirs: c.addDirs,
-      // On the Mac the owner chose all this for the session itself; a phone passes its own, shorter list.
-      confirm: [`folder:${r.account}|${r.cwd}`, `trust:${real(r.cwd)}`, `metered:${m}`, ...confirm],
+      // Imported history carries no owner decisions. Phones pass a shorter list in over.
+      confirm: r.origin === "import" ? confirm : [`folder:${r.account}|${r.cwd}`, `trust:${real(r.cwd)}`, `metered:${m}`, ...confirm],
       ...over,
     },
     { resume: r.id, fork: true, implied: true },
@@ -1470,7 +1475,13 @@ export const scanPi = () =>
     const a = accounts.find((x) => x.provider === "pi" && x.enabled);
     if (!a) return;
     let changed = false;
-    const metas = await scanPiMetas();
+    let metas: Awaited<ReturnType<typeof scanPiMetas>> = null;
+    try {
+      metas = await scanPiMetas();
+    } catch (e) {
+      log("pi scan", e as Error);
+    }
+    if (!metas) return;
     const seenIds = new Set<string>();
     for (const m of metas) {
       const uid = `${a.id}:${m.id}`;

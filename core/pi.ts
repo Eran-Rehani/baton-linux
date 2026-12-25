@@ -1,5 +1,5 @@
 // Pi coding agent driver (`pi --mode rpc`) and read-only JSONL history indexer (`~/.pi/agent/sessions`).
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Answer, Driver, DriverOpts, Sink } from "./driver.ts";
 import { Transcript } from "./transcript.ts";
@@ -52,14 +52,8 @@ const toolKind = (name: string): ToolKind => {
 
 function listJsonl(dir: string): string[] {
   const out: string[] = [];
-  if (!existsSync(dir)) return out;
   const walk = (d: string) => {
-    let entries: import("node:fs").Dirent[] = [];
-    try {
-      entries = readdirSync(d, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const entries = readdirSync(d, { withFileTypes: true });
     for (const e of entries) {
       const p = join(d, e.name);
       if (e.isDirectory()) walk(p);
@@ -73,9 +67,10 @@ function listJsonl(dir: string): string[] {
 /** Parse one Pi session JSONL file into summary metadata (read-only). */
 export function parsePiFile(path: string): PiSessionMeta | null {
   let raw = "";
-  let st: { mtimeMs: number; size: number };
+  let st: import("node:fs").Stats;
   try {
-    st = statSync(path);
+    st = lstatSync(path);
+    if (!st.isFile()) return null;
     raw = readFileSync(path, "utf8");
   } catch {
     return null;
@@ -103,6 +98,7 @@ export function parsePiFile(path: string): PiSessionMeta | null {
     let o: any;
     try {
       o = JSON.parse(line);
+      if (!o || typeof o !== "object") continue;
     } catch {
       continue;
     }
@@ -181,17 +177,19 @@ export function parsePiFile(path: string): PiSessionMeta | null {
 }
 
 /** Fast streaming Pi session scanner backed by the Rust `baton-index` helper when installed. */
-export async function scanPiMetas(dir = PI_SESSIONS): Promise<PiSessionMeta[]> {
+export async function scanPiMetas(dir = PI_SESSIONS): Promise<PiSessionMeta[] | null> {
+  // A missing mount or incomplete scan cannot establish which sessions were deleted.
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
   const rustBin = trustedHelper("baton-index");
   if (rustBin) {
     const r = await run([rustBin, "scan-pi", dir], { timeout: 30_000, max: 20_000_000 });
-    if (r.code === 0 && !r.cut && !r.timedOut && r.out.trim()) {
+    if (r.code === 0 && !r.cut && !r.timedOut) {
       const out: PiSessionMeta[] = [];
       for (const line of r.out.split("\n")) {
         if (!line.trim()) continue;
         try {
           const s = JSON.parse(line);
-          if (s && typeof s.id === "string") {
+          if (s && typeof s.id === "string" && s.id.length > 0) {
             out.push({
               id: s.id,
               path: String(s.path || ""),
@@ -214,8 +212,10 @@ export async function scanPiMetas(dir = PI_SESSIONS): Promise<PiSessionMeta[]> {
                 ? s.texts.map((x: any) => (typeof x === "string" ? x : String(x?.text || ""))).filter(Boolean)
                 : [],
             });
-          }
-        } catch {}
+          } else return null;
+        } catch {
+          return null;
+        }
       }
       return out;
     }
@@ -223,7 +223,8 @@ export async function scanPiMetas(dir = PI_SESSIONS): Promise<PiSessionMeta[]> {
   const out: PiSessionMeta[] = [];
   for (const f of listPiFiles(dir)) {
     const m = parsePiFile(f.path);
-    if (m) out.push(m);
+    if (!m) return null;
+    out.push(m);
   }
   return out;
 }
@@ -231,11 +232,16 @@ export async function scanPiMetas(dir = PI_SESSIONS): Promise<PiSessionMeta[]> {
 /** List all Pi session JSONL files with mtimes (fast scan). */
 export function listPiFiles(dir = PI_SESSIONS): { path: string; mtime: number; size: number }[] {
   const out: { path: string; mtime: number; size: number }[] = [];
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return out;
   for (const path of listJsonl(dir)) {
+    let s: import("node:fs").Stats;
     try {
-      const s = statSync(path);
-      out.push({ path, mtime: s.mtimeMs, size: s.size });
-    } catch {}
+      s = lstatSync(path);
+    } catch {
+      continue;
+    }
+    if (!s.isFile()) continue;
+    out.push({ path, mtime: s.mtimeMs, size: s.size });
   }
   return out;
 }
@@ -273,6 +279,7 @@ export class PiTranscript extends Transcript {
       let o: any;
       try {
         o = JSON.parse(line);
+        if (!o || typeof o !== "object") continue;
       } catch {
         continue;
       }
@@ -288,6 +295,7 @@ export class PiTranscript extends Transcript {
       let o: any;
       try {
         o = JSON.parse(line);
+        if (!o || typeof o !== "object") continue;
       } catch {
         continue;
       }
@@ -345,15 +353,17 @@ export async function probePi(a: Account): Promise<AccountCaps> {
     let o: any;
     try {
       o = JSON.parse(line);
+      if (!o || typeof o !== "object") continue;
     } catch {
       continue;
     }
-    if (o.type === "response" && o.id === "probe_state" && o.success && o.data?.model) {
+    if (o?.type === "response" && o.id === "probe_state" && o.success && o.data?.model) {
       const m = o.data.model;
       defaultModel = m.provider ? `${m.provider}/${m.id}` : String(m.id);
     }
-    if (o.type === "response" && o.id === "probe_models" && o.success && Array.isArray(o.data?.models)) {
+    if (o?.type === "response" && o.id === "probe_models" && o.success && Array.isArray(o.data?.models)) {
       for (const m of o.data.models.slice(0, 60)) {
+        if (typeof m?.id !== "string" || !m.id) continue;
         const id = m.provider ? `${m.provider}/${m.id}` : String(m.id);
         const free = m.cost && m.cost.input === 0 && m.cost.output === 0;
         models.push({
@@ -379,9 +389,8 @@ export class PiDriver implements Driver {
   private _alive = false;
   private _busy = false;
   private closing = false;
-  private pendingState: { id: string; resolve: (id: string) => void; reject: (e: Error) => void } | null = null;
-  private pendingRpc = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }>();
-  private stderrBuf = "";
+  private prompts = new Set<string>();
+  private pendingRpc = new Map<string, { command: string; resolve: (v: any) => void; reject: (e: Error) => void }>();
   private sink: Sink;
   private tr: Transcript;
   private opts: DriverOpts;
@@ -397,12 +406,19 @@ export class PiDriver implements Driver {
   get pid() {
     return this.p?.pid;
   }
-  private writeRpc(msg: Record<string, unknown>) {
-    try {
-      this.p?.stdin?.write(JSON.stringify(msg) + "\n");
-    } catch {}
+  private async writeRpc(msg: Record<string, unknown>) {
+    const input = this.p?.stdin;
+    if (!input || !this._alive) throw new Error("pi process is not running");
+    input.write(JSON.stringify(msg) + "\n");
+    await input.flush();
+  }
+  private rejectPending(err: Error) {
+    this.prompts.clear();
+    for (const rpc of this.pendingRpc.values()) rpc.reject(err);
+    this.pendingRpc.clear();
   }
   async start(): Promise<void> {
+    if (this.p || this.closing) throw new Error("Pi driver already started or closed");
     if (this.opts.readOnly || this.opts.access === "plan") {
       throw new Error("Pi RPC does not enforce read-only or plan-mode sandboxing yet");
     }
@@ -423,72 +439,50 @@ export class PiDriver implements Driver {
     this.p = p;
     this._alive = true;
 
-    jsonLines(p.stdout as ReadableStream<Uint8Array>, (v) => this.handle(v)).catch((e) => log("pi stdout", e));
-    // Drain bounded stderr (<= 16 KB) so the child can never deadlock on a full pipe.
-    (async () => {
-      try {
-        const reader = (p.stderr as ReadableStream<Uint8Array>).getReader();
-        const dec = new TextDecoder();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && this.stderrBuf.length < 16_384) this.stderrBuf += dec.decode(value, { stream: true });
-        }
-      } catch {}
-    })();
-    p.exited.then((code) => {
+    const stdout = jsonLines(p.stdout, (v) => this.handle(v)).catch(() => {
+      this.rejectPending(new Error("Pi RPC output unavailable"));
+      p.kill();
+    });
+    // Drain without retaining provider diagnostics, which can include login details.
+    p.stderr.pipeTo(new WritableStream()).catch(() => {});
+    p.exited.then(async (code) => {
+      // A final response may still be buffered when the exit signal arrives.
+      await Promise.race([stdout, Bun.sleep(100)]);
       this._alive = false;
-      const err = new Error(`pi exited (${code})${this.stderrBuf.trim() ? `: ${oneLine(this.stderrBuf, 200)}` : ""}`);
-      if (this.pendingState) {
-        this.pendingState.reject(err);
-        this.pendingState = null;
-      }
-      for (const [k, pr] of this.pendingRpc) {
-        this.pendingRpc.delete(k);
-        pr.reject(err);
-      }
+      const err = new Error(`pi exited (${code})`);
+      this.rejectPending(err);
       if (!this.closing) this.sink.exit(code === 0 ? null : err.message);
     });
-    // Wait for correlated get_state so every new Pi session has a real nativeId before registration.
-    const stateId = `s_${++this.reqId}`;
-    await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.pendingState?.id === stateId) {
-          this.pendingState = null;
-          reject(new Error("pi get_state timed out"));
-        }
-      }, 10_000);
-      this.pendingState = {
-        id: stateId,
-        resolve: (sid) => {
-          clearTimeout(timer);
-          resolve(sid);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      };
-      this.writeRpc({ id: stateId, type: "get_state" });
-    });
+    try {
+      const { data } = await this.callRpc({ type: "get_state" }, 10_000);
+      if (!this._alive || p.exitCode !== null) throw new Error("Pi closed during startup");
+      if (typeof data?.sessionId !== "string" || !data.sessionId.trim()) throw new Error("Pi returned no session ID");
+      const m = data.model;
+      this.sink.info({
+        nativeId: data.sessionId,
+        model: m?.provider ? `${m.provider}/${m.id}` : m?.id,
+        effort: data.thinkingLevel,
+        ctxMax: m?.contextWindow,
+      });
+    } catch (err) {
+      await this.close();
+      throw err;
+    }
     this.sink.status("idle");
   }
   private handle(v: any) {
     if (!v || typeof v !== "object") return;
-    if (v.type === "response" && v.command === "get_state" && this.pendingState && v.id === this.pendingState.id) {
-      const p = this.pendingState;
-      this.pendingState = null;
-      if (v.success && v.data?.sessionId) {
-        const m = v.data.model;
-        this.sink.info({
-          nativeId: String(v.data.sessionId),
-          model: m?.provider ? `${m.provider}/${m.id}` : m?.id,
-          effort: v.data.thinkingLevel,
-          ctxMax: m?.contextWindow,
-        });
-        p.resolve(String(v.data.sessionId));
-      } else {
-        p.reject(new Error(String(v.error || "pi get_state failed")));
+    if (!this._alive) return;
+    if (v.type === "response" && typeof v.id === "string") {
+      const rpc = this.pendingRpc.get(v.id);
+      if (rpc) {
+        this.pendingRpc.delete(v.id);
+        if (v.command !== rpc.command || v.success !== true) rpc.reject(new Error(`Pi ${rpc.command} failed`));
+        else rpc.resolve(v);
+      } else if (this.prompts.delete(v.id) && (v.command !== "prompt" || v.success !== true)) {
+        if (this._busy) return;
+        this.sink.status("idle");
+        this.sink.turnEnd({ error: "Pi rejected the prompt" });
       }
       return;
     }
@@ -509,28 +503,18 @@ export class PiDriver implements Driver {
       }
       return;
     }
-    if (v.type === "message_end" && this.curItemId && this.curText) {
+    if ((v.type === "message_end" || v.type === "agent_end") && this.curItemId && this.curText) {
       const it: Item = { k: "text", id: this.curItemId, ts: Date.now(), text: this.curText, partial: false };
       this.sink.items(this.tr.upsert([it]));
       this.curText = "";
       this.curItemId = null;
-      return;
     }
-    if (v.type === "agent_end") {
+    if (v.type === "agent_end" && this._busy) {
       this._busy = false;
+      this.prompts.clear();
       this.sink.status("idle");
       this.sink.turnEnd({});
       return;
-    }
-    if (v.type === "response" && typeof v.id === "string" && this.pendingRpc.has(v.id)) {
-      const pr = this.pendingRpc.get(v.id)!;
-      this.pendingRpc.delete(v.id);
-      if (v.success === false) pr.reject(new Error(String(v.error || "pi rpc error")));
-      else pr.resolve(v);
-      return;
-    }
-    if (v.type === "response" && v.success === false && v.error) {
-      this.sink.turnEnd({ error: String(v.error) });
     }
   }
   async send(text: string, images: Img[] | undefined, id: string): Promise<void> {
@@ -540,16 +524,23 @@ export class PiDriver implements Driver {
     const imgBlocks = (images || [])
       .filter((img) => img.data)
       .map((img) => ({ type: "image", mimeType: img.mime, data: img.data }));
-    this.writeRpc({
-      id: `p_${++this.reqId}`,
-      type: "prompt",
-      message: text,
-      ...(imgBlocks.length ? { images: imgBlocks } : {}),
-      ...(this._busy ? { streamingBehavior: "steer" } : {}),
-    });
+    const promptId = `p_${++this.reqId}`;
+    this.prompts.add(promptId);
+    try {
+      await this.writeRpc({
+        id: promptId,
+        type: "prompt",
+        message: text,
+        ...(imgBlocks.length ? { images: imgBlocks } : {}),
+        ...(this._busy ? { streamingBehavior: "steer" } : {}),
+      });
+    } catch (err) {
+      this.prompts.delete(promptId);
+      throw err;
+    }
   }
   async interrupt(): Promise<void> {
-    this.writeRpc({ id: `a_${++this.reqId}`, type: "abort" });
+    await this.callRpc({ type: "abort" });
   }
   async answer(_id: string, _a: Answer): Promise<void> {
     // Pi RPC runs without host-answered permission prompts by default.
@@ -561,6 +552,7 @@ export class PiDriver implements Driver {
         if (this.pendingRpc.delete(id)) reject(new Error(`pi rpc ${String(msg.type)} timed out`));
       }, timeoutMs);
       this.pendingRpc.set(id, {
+        command: String(msg.type),
         resolve: (v) => {
           clearTimeout(timer);
           resolve(v);
@@ -570,14 +562,20 @@ export class PiDriver implements Driver {
           reject(e);
         },
       });
-      this.writeRpc({ ...msg, id });
+      this.writeRpc({ ...msg, id }).catch(() => {
+        const rpc = this.pendingRpc.get(id);
+        this.pendingRpc.delete(id);
+        rpc?.reject(new Error("Pi RPC write failed"));
+      });
     });
   }
-  async configure(c: { model?: string; effort?: string }): Promise<boolean> {
+  async configure(c: { model?: string; effort?: string; access?: DriverOpts["access"] }): Promise<boolean> {
+    if (c.access && c.access !== this.opts.access) return false;
     if (c.model) {
       const [provider, ...rest] = c.model.split("/");
       const modelId = rest.join("/");
-      if (modelId) await this.callRpc({ type: "set_model", provider, modelId });
+      if (!provider || !modelId) return false;
+      await this.callRpc({ type: "set_model", provider, modelId });
     }
     if (c.effort) await this.callRpc({ type: "set_thinking_level", level: c.effort });
     return true;
@@ -585,6 +583,8 @@ export class PiDriver implements Driver {
   async close(): Promise<void> {
     this.closing = true;
     this._alive = false;
+    this._busy = false;
+    this.rejectPending(new Error("Pi driver closed"));
     try {
       this.p?.stdin?.end();
     } catch {}

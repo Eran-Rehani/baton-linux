@@ -26,12 +26,12 @@ export function dataDir(): string {
 export function safeRoots(): readonly string[] {
   if (IS_MAC) return [HOME, "/private/tmp", "/Volumes"];
   if (IS_LINUX) {
-    let user = process.env.USER || "";
+    let user = "";
     try {
-      user ||= userInfo().username;
+      user = userInfo().username;
     } catch {}
     const roots = [HOME, "/tmp"];
-    if (user) {
+    if (user && !user.includes("/") && user !== "." && user !== "..") {
       for (const p of [`/run/media/${user}`, `/media/${user}`]) if (existsSync(p)) roots.push(p);
     }
     return roots;
@@ -175,19 +175,22 @@ export async function openTerminalScript(
   run: RunFn,
   findBin: (name: string) => string | null,
 ): Promise<void> {
+  if (!spec.name || spec.name.includes("/") || spec.name.includes("\0")) throw new Error("Invalid script name");
   if (!existsSync(spec.dir)) mkdirSync(spec.dir, { recursive: true, mode: 0o700 });
   const suffix = IS_MAC ? ".command" : ".sh";
   const file = join(spec.dir, `${spec.name}${suffix}`);
   const dropEnv = IS_MAC
     ? `#!/bin/zsh -l\nzmodload zsh/parameter\nfor v in \${(k)parameters}; do [[ $v == (ANTHROPIC_*|CLAUDE_CODE_*|CLAUDECODE|OPENAI_*|CODEX_*|GEMINI_*|GOOGLE_API*|GOOGLE_GENAI*|DEEPSEEK_*|OPENROUTER_*|MISTRAL_*|XAI_*|AI_GATEWAY*) ]] && unset $v; done\n`
-    : `#!/bin/sh\nfor v in $(env | cut -d= -f1); do case "$v" in ANTHROPIC_*|CLAUDE_*|CLAUDECODE|OPENAI_*|CODEX_*|GEMINI_*|GOOGLE_API*|GOOGLE_GENAI*|DEEPSEEK_*|OPENROUTER_*|MISTRAL_*|XAI_*|AI_GATEWAY*|LD_*|BASH_FUNC_*) unset "$v" ;; esac; done\ntrap 'rm -f -- ${shq(file)}' EXIT\n`;
-  writeFileSync(file, `${dropEnv}cd ${shq(spec.cwd)} || exit 1\nclear\n${spec.body}\n`, { mode: 0o700 });
+    : `#!/bin/sh\nfor v in $(env | cut -d= -f1); do case "$v" in ANTHROPIC_*|CLAUDE_*|CLAUDECODE|OPENAI_*|CODEX_*|GEMINI_*|GOOGLE_API*|GOOGLE_GENAI*|DEEPSEEK_*|OPENROUTER_*|MISTRAL_*|XAI_*|AI_GATEWAY*|LD_*|BASH_FUNC_*) unset "$v" ;; esac; done\ntrap ${shq(`rm -f -- ${shq(file)}`)} EXIT\n`;
+  writeFileSync(file, `${dropEnv}cd ${shq(spec.cwd)} || exit 1\nclear\n${spec.body}\n`, { mode: 0o700, flag: "wx" });
   if (IS_MAC) {
     const r = await run(["/usr/bin/open", "-a", "Terminal", file]);
     if (r.code) throw new Error("Terminal could not be opened");
     return;
   }
   if (IS_LINUX) {
+    const { agentEnv } = await import("./util.ts");
+    const env = agentEnv();
     const candidates: { path: string; args: (f: string) => string[] }[] = [];
     if (process.env.TERMINAL) {
       const p = findBin(process.env.TERMINAL);
@@ -199,7 +202,7 @@ export async function openTerminalScript(
     }
     for (const c of candidates) {
       try {
-        Bun.spawn([c.path, ...c.args(file)], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
+        Bun.spawn([c.path, ...c.args(file)], { env, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
         return;
       } catch {}
     }
@@ -256,7 +259,9 @@ export async function sendDesktopNotification(title: string, body: string, subti
     return;
   }
   if (IS_LINUX && existsSync("/usr/bin/notify-send")) {
-    await run(["/usr/bin/notify-send", "-a", "Baton", `${title}${subtitle ? ` (${subtitle})` : ""}`, body || "Open Baton to see it"], {
+    const summary = `${title}${subtitle ? ` (${subtitle})` : ""}`.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+    const plain = body.replaceAll("\0", " ").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    await run(["/usr/bin/notify-send", "-a", "Baton", "--", summary || "Baton", plain || "Open Baton to see it"], {
       timeout: 4000,
     });
   }
@@ -298,31 +303,17 @@ export async function userIdleState(
         else if (kv.LockedHint === "no") locked = false;
         if (kv.Active === "no") return { locked: locked ?? true, idleSeconds, active: false };
         if (kv.IdleHint === "yes") idleSeconds = idleSecondsThreshold;
-      }
-    }
-    // Sway/Wayland idle/lock detection (if swaymsg is available) alongside loginctl.
-    if (process.env.SWAYSOCK && existsSync("/usr/bin/swaymsg")) {
-      const r = await run(["/usr/bin/swaymsg", "-t", "get_seats", "-r"], { timeout: 2000 });
-      if (r.code === 0) {
-        try {
-          const seats = JSON.parse(r.out);
-          if (Array.isArray(seats) && seats.length > 0) {
-            // Note: swaymsg confirms an active Sway session; lock/idle still come from loginctl/LockedHint.
-          }
-        } catch {}
+        else if (kv.IdleHint === "no") idleSeconds = 0;
       }
     }
     // X11 idle time (milliseconds) via xprintidle if installed and not running pure Wayland.
     if (process.env.DISPLAY && process.env.XDG_SESSION_TYPE !== "wayland" && existsSync("/usr/bin/xprintidle")) {
       const r = await run(["/usr/bin/xprintidle"], { timeout: 2000 });
       const ms = Number(r.out.trim());
-      if (r.code === 0 && Number.isFinite(ms) && ms >= 0) idleSeconds = ms / 1000;
+      if (r.code === 0 && /^\d+$/.test(r.out.trim()) && Number.isSafeInteger(ms)) idleSeconds = Math.max(idleSeconds ?? 0, ms / 1000);
     }
     // Fallback: if we have no idle/lock reading at all on Linux, assume away so phone alerts aren't suppressed.
-    if (locked === true) return { locked: true, idleSeconds, active: false };
-    if (idleSeconds === null && locked === null) return { locked: null, idleSeconds: null, active: false };
-    const active = idleSeconds === null ? true : idleSeconds < idleSecondsThreshold;
-    return { locked, idleSeconds, active };
+    return { locked, idleSeconds, active: locked !== true && idleSeconds !== null && idleSeconds < idleSecondsThreshold };
   }
   return { locked: null, idleSeconds: null, active: false };
 }

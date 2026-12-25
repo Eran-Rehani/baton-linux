@@ -35,7 +35,8 @@ const agent = (v: unknown): Account => {
 const folder = (v: unknown) => {
   const p = expand(text(v, 1000, "folder"));
   if (!p.startsWith("/")) return no("Choose a folder");
-  return hub.all().some((s) => s.cwd === p || s.project === p) ? p : no("Open a new folder on the Mac first");
+  const known = hub.all().some((s) => s.origin !== "import" && s.origin !== "automated" && (s.cwd === p || s.project === p));
+  return known ? p : no("Open a new folder on the Mac first");
 };
 const LEVELS: Access[] = ["plan", "ask", "edits", "auto", "full"];
 /** The highest level a phone may give: what the owner set as this agent's default on the Mac, at least "ask", never full access. */
@@ -233,7 +234,10 @@ const RULES: Record<string, Rule> = {
       return {
         uid,
         prompt: maybe(p.prompt, PROMPT, "message"),
-        over: { access: LEVELS[level], confirm: [`folder:${s.account}|${s.cwd}`, ...yes(p.confirm)] },
+        over: {
+          access: LEVELS[level],
+          confirm: s.origin === "import" ? yes(p.confirm) : [`folder:${s.account}|${s.cwd}`, ...yes(p.confirm)],
+        },
       };
     },
   },

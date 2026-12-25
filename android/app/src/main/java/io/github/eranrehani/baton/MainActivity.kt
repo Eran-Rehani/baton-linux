@@ -24,10 +24,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : FragmentActivity() {
-    private lateinit var store: SecureStore
     private lateinit var client: BatonClient
 
     private val notifPermLauncher = registerForActivityResult(
@@ -37,21 +39,34 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        var initError: String? = null
         runCatching { NotificationHelper.ensureChannel(this) }
         runCatching { requestNotificationPermissionIfNeeded() }
 
-        try {
-            store = SecureStore(this)
-            client = BatonClient(store) { uid, askId, title, body ->
-                NotificationHelper.show(this, uid, askId, title, body)
-            }
-            if (store.isPaired()) client.connect()
-        } catch (t: Throwable) {
-            initError = "${t::class.java.simpleName}: ${t.message ?: "(no message)"}\n${t.stackTraceToString().take(1500)}"
-        }
-
         setContent {
+            var ready by remember { mutableStateOf(false) }
+            var failed by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                var starting: BatonClient? = null
+                try {
+                    client = withContext(Dispatchers.IO) {
+                        val store = SecureStore(applicationContext)
+                        BatonClient(store) { uid, askId, title, body ->
+                            NotificationHelper.show(applicationContext, uid, askId, title, body)
+                        }.also {
+                            starting = it
+                            if (store.isPaired()) it.connect()
+                        }
+                    }
+                    ready = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    failed = true
+                } finally {
+                    if (!ready) starting?.close()
+                }
+            }
+
             MaterialTheme(
                 colorScheme = if (Build.VERSION.SDK_INT >= 31) {
                     runCatching { dynamicDarkColorScheme(LocalContext.current) }.getOrElse { darkColorScheme() }
@@ -60,7 +75,7 @@ class MainActivity : FragmentActivity() {
                 },
             ) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    if (initError != null) {
+                    if (failed) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -69,7 +84,11 @@ class MainActivity : FragmentActivity() {
                         ) {
                             Text("Baton startup error", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.error)
                             Spacer(Modifier.height(12.dp))
-                            Text(initError!!, style = MaterialTheme.typography.bodySmall)
+                            Text("Could not open secure storage or connect. Restart Baton to retry.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else if (!ready) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
                         }
                     } else {
                         BatonApp(
@@ -154,6 +173,9 @@ private fun PairScreen(client: BatonClient) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .safeDrawingPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,

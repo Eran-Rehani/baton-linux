@@ -29,16 +29,15 @@ fn read_ppid(stat_str: &str) -> Option<u32> {
     parts.next()?.parse::<u32>().ok()
 }
 
-fn count_shells(pids: &[u32]) -> HashMap<String, u32> {
+fn count_shells(pids: &[u32]) -> std::io::Result<HashMap<String, u32>> {
     let want: HashSet<u32> = pids.iter().copied().collect();
     let mut counts: HashMap<String, u32> = pids.iter().map(|p| (p.to_string(), 0)).collect();
     if want.is_empty() {
-        return counts;
+        return Ok(counts);
     }
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return counts;
-    };
-    for entry in entries.flatten() {
+    let entries = fs::read_dir("/proc")?;
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
@@ -59,7 +58,9 @@ fn count_shells(pids: &[u32]) -> HashMap<String, u32> {
         let mut cmdline = Vec::new();
         if let Ok(f) = fs::File::open(dir.join("cmdline")) {
             use std::io::Read;
-            let _ = f.take(65_536).read_to_end(&mut cmdline);
+            if f.take(65_536).read_to_end(&mut cmdline).is_err() {
+                continue;
+            }
         } else {
             continue;
         }
@@ -67,7 +68,7 @@ fn count_shells(pids: &[u32]) -> HashMap<String, u32> {
             *counts.entry(ppid.to_string()).or_insert(0) += 1;
         }
     }
-    counts
+    Ok(counts)
 }
 
 fn free_disk_gib(path: &str) -> Option<u64> {
@@ -94,10 +95,10 @@ fn read_meminfo_kb(content: &str, key: &str) -> Option<u64> {
 
 fn parse_psi_avg10(content: &str, kind: &str) -> Option<f64> {
     for line in content.lines() {
-        if line.starts_with(kind) {
+        if line.split_whitespace().next() == Some(kind) {
             for tok in line.split_whitespace() {
                 if let Some(v) = tok.strip_prefix("avg10=") {
-                    return v.parse::<f64>().ok();
+                    return v.parse::<f64>().ok().filter(|v| (0.0..=100.0).contains(v));
                 }
             }
         }
@@ -116,13 +117,13 @@ fn read_power_monitor() -> Option<Monitor> {
             && (name.starts_with("AC") || name.starts_with("ACAD") || name.starts_with("ADP"))
         {
             if let Ok(s) = fs::read_to_string(entry.path().join("online")) {
-                on_ac = Some(s.trim() == "1");
+                on_ac = match s.trim() { "1" => Some(true), "0" => Some(false), _ => None };
             }
         }
         if bat_pct.is_none() && name.starts_with("BAT") {
             if let Ok(s) = fs::read_to_string(entry.path().join("capacity")) {
                 let t = s.trim();
-                if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+                if t.parse::<u8>().is_ok_and(|p| p <= 100) {
                     bat_pct = Some(t.to_string());
                 }
             }
@@ -151,7 +152,7 @@ fn system_status(path: &str) -> Vec<Monitor> {
     let total_kb = read_meminfo_kb(&mem_text, "MemTotal:");
     let avail_kb = read_meminfo_kb(&mem_text, "MemAvailable:");
     let avail_pct = match (total_kb, avail_kb) {
-        (Some(t), Some(a)) if t > 0 => Some(((a as f64 / t as f64) * 100.0).round() as u64),
+        (Some(t), Some(a)) if t > 0 && a <= t => Some(((a as f64 / t as f64) * 100.0).round() as u64),
         _ => None,
     };
 
@@ -166,7 +167,10 @@ fn system_status(path: &str) -> Vec<Monitor> {
         Some(_) => "ok",
     };
     let mem_detail = match some10 {
-        Some(s) => Some(format!("PSI some {s}% · full {}% (10s)", full10.unwrap_or(0.0))),
+        Some(s) => Some(match full10 {
+            Some(f) => format!("PSI some {s}% · full {f}% (10s)"),
+            None => format!("PSI some {s}% (10s)"),
+        }),
         None => Some("Hibernated agents use no memory.".to_string()),
     };
 
@@ -202,18 +206,20 @@ fn system_status(path: &str) -> Vec<Monitor> {
     out
 }
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("count-shells") => {
-            let pids: Vec<u32> = args[1..].iter().filter_map(|s| s.parse::<u32>().ok()).collect();
-            let res = count_shells(&pids);
-            println!("{}", serde_json::to_string(&res).unwrap_or_else(|_| "{}".into()));
+            let pids = args[1..].iter().map(|s| {
+                s.parse::<u32>().ok().filter(|p| *p > 0).ok_or(std::io::ErrorKind::InvalidInput)
+            }).collect::<Result<Vec<_>, _>>()?;
+            let res = count_shells(&pids)?;
+            println!("{}", serde_json::to_string(&res)?);
         }
         Some("system-status") => {
             let path = args.get(1).map(String::as_str).unwrap_or("/");
             let res = system_status(path);
-            println!("{}", serde_json::to_string(&res).unwrap_or_else(|_| "[]".into()));
+            println!("{}", serde_json::to_string(&res)?);
         }
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
@@ -223,6 +229,7 @@ fn main() {
             std::process::exit(2);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -244,5 +251,12 @@ mod tests {
         let psi = "some avg10=1.25 avg60=0.50 avg300=0.10 total=100\nfull avg10=0.05 avg60=0.00 avg300=0.00 total=5\n";
         assert_eq!(parse_psi_avg10(psi, "some"), Some(1.25));
         assert_eq!(parse_psi_avg10(psi, "full"), Some(0.05));
+    }
+
+    #[test]
+    fn malformed_pressure_is_unknown() {
+        for psi in ["somewhere avg10=1", "some avg10=NaN", "some avg10=-1", "some avg10=101"] {
+            assert_eq!(parse_psi_avg10(psi, "some"), None);
+        }
     }
 }

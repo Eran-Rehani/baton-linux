@@ -4,16 +4,16 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import java.security.KeyStore
+import androidx.annotation.WorkerThread
 
 /**
  * Hardware-backed Android Keystore storage for the paired Tailscale URL and `__Host-baton` secret.
  * Never persisted in plaintext XML or Android backups (allowBackup="false").
- * Gracefully recovers from corrupted Keystore/EncryptedSharedPreferences state on startup.
+ * Opening the Keystore and loading preferences may block on disk or hardware.
  */
-class SecureStore(context: Context) {
+class SecureStore @WorkerThread constructor(context: Context) {
     private val appContext = context.applicationContext
-    private val prefs: SharedPreferences = openEncryptedOrRecover(appContext)
+    private val prefs: SharedPreferences = createEncrypted(appContext)
 
     var baseUrl: String?
         get() = prefs.getString("base_url", null)
@@ -31,7 +31,6 @@ class SecureStore(context: Context) {
 
     companion object {
         private const val PREF_FILE = "baton_secure"
-        private const val FALLBACK_FILE = "baton_secure_fallback"
 
         private fun createEncrypted(context: Context): SharedPreferences {
             val masterKey = MasterKey.Builder(context)
@@ -44,26 +43,6 @@ class SecureStore(context: Context) {
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
-        }
-
-        private fun openEncryptedOrRecover(context: Context): SharedPreferences {
-            return try {
-                createEncrypted(context)
-            } catch (_: Throwable) {
-                // Recover once by deleting corrupted prefs & Keystore master key entry.
-                runCatching { context.deleteSharedPreferences(PREF_FILE) }
-                runCatching {
-                    val ks = KeyStore.getInstance("AndroidKeyStore")
-                    ks.load(null)
-                    ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-                }
-                try {
-                    createEncrypted(context)
-                } catch (_: Throwable) {
-                    // Last-resort so the app never crashes on launch on broken OEM Keystores.
-                    context.getSharedPreferences(FALLBACK_FILE, Context.MODE_PRIVATE)
-                }
-            }
         }
     }
 }
