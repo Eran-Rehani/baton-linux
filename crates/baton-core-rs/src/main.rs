@@ -1,5 +1,11 @@
 #[allow(dead_code)]
+mod acp;
+#[allow(dead_code)]
+mod claude_driver;
+#[allow(dead_code)]
 mod claude_parse;
+#[allow(dead_code)]
+mod codex;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
@@ -12,7 +18,11 @@ mod git;
 #[allow(dead_code)]
 mod insights;
 #[allow(dead_code)]
+mod pi_driver;
+#[allow(dead_code)]
 mod policy;
+#[allow(dead_code)]
+mod rpc_proc;
 #[allow(dead_code)]
 mod ssh;
 #[allow(dead_code)]
