@@ -1747,12 +1747,24 @@ pub async fn dispatch(
                 if let Some(mc) = m.get("confirm").and_then(Value::as_array) {
                     confirm.extend(mc.iter().filter_map(Value::as_str).map(str::to_owned));
                 }
+                let base_cwd = optional_string(m, "cwd")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| cwd.clone());
+                let member_cwd = if isolate {
+                    match create_worktree(ctx.home, &base_cwd, &title) {
+                        Ok(wt) => wt,
+                        Err(e) => {
+                            errors.push(format!("{}: {e}", acc.label));
+                            continue;
+                        }
+                    }
+                } else {
+                    base_cwd
+                };
                 let spec = hub::StartSpec {
                     account: acc.id.clone(),
-                    cwd: optional_string(m, "cwd")
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| cwd.clone()),
+                    cwd: member_cwd,
                     prompt: prompt.clone(),
                     id: None,
                     title: Some(title.clone()),
@@ -2447,6 +2459,72 @@ fn ssh_script(place: &ssh::Place, script: &str) -> Result<String, ApiError> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn create_worktree(home: &Path, cwd: &str, label: &str) -> Result<String, ApiError> {
+    let expanded = baton_env::expand(cwd);
+    let top_out = Command::new("git")
+        .args(["-C", &expanded.to_string_lossy(), "rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| ApiError::Internal(format!("git rev-parse failed: {e}")))?;
+    if !top_out.status.success() {
+        return Err(ApiError::Invalid(
+            "A separate worktree needs a Git repository".into(),
+        ));
+    }
+    let top = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if top.is_empty() {
+        return Err(ApiError::Invalid(
+            "A separate worktree needs a Git repository".into(),
+        ));
+    }
+    let slug: String = label
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(32)
+        .collect();
+    let slug = if slug.is_empty() {
+        "task".to_string()
+    } else {
+        slug
+    };
+    let id = format!("{slug}-{}", baton_env::rid(4));
+    let repo_name = Path::new(&top)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let wt_root = home.join(".local/share/baton/worktrees");
+    std::fs::create_dir_all(&wt_root)
+        .map_err(|e| ApiError::Internal(format!("mkdir worktrees: {e}")))?;
+    let dir = wt_root.join(format!("{repo_name}-{id}"));
+    let add_out = Command::new("git")
+        .args([
+            "-C",
+            &top,
+            "worktree",
+            "add",
+            "-b",
+            &format!("baton/{id}"),
+            &dir.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| ApiError::Internal(format!("git worktree add failed: {e}")))?;
+    if !add_out.status.success() {
+        let err = String::from_utf8_lossy(&add_out.stderr);
+        let msg: String = err.trim().chars().take(300).collect();
+        return Err(ApiError::Internal(format!("Could not create a worktree: {msg}")));
+    }
+    Ok(dir.to_string_lossy().into_owned())
 }
 
 fn safe_home_path(home: &Path, raw: &str) -> Result<PathBuf, ApiError> {

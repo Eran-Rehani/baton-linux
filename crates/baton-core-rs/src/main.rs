@@ -1018,14 +1018,32 @@ impl Drop for CoreJsonGuard {
                                 let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
                                 let mut stream = String::new();
                                 stream.push_str(mcp_door::sse_open());
-                                let reply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {
-                                        "code": -32000,
-                                        "message": format!("No live door connection available for tool '{tool}'"),
-                                    }
-                                });
+                                stream.push_str(mcp_door::sse_waiting());
+                                let reply = if matches!(tool, "baton_doors" | "list_doors") {
+                                    let list: Vec<Value> = doors
+                                        .iter()
+                                        .map(|d| json!({"slug": d.slug, "label": d.label}))
+                                        .collect();
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "content": [{
+                                                "type": "text",
+                                                "text": serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+                                            }]
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": format!("No live door connection available for tool '{tool}'"),
+                                        }
+                                    })
+                                };
                                 stream.push_str(&mcp_door::sse_message(&reply));
                                 (
                                     StatusCode::OK,
