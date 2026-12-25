@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun QrScannerDialog(
-    onScanned: (url: String, code: String) -> Unit,
+    onScanned: (url: String, code: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -193,7 +193,7 @@ private fun analyzeImage(
     scanner: BarcodeScanner,
     handled: AtomicBoolean,
     onHint: (String) -> Unit,
-    onValid: (url: String, code: String) -> Unit,
+    onValid: (url: String, code: String?) -> Unit,
 ) {
     val mediaImage = imageProxy.image
     if (mediaImage == null) {
@@ -211,7 +211,7 @@ private fun analyzeImage(
             if (handled.get()) return@addOnSuccessListener
             for (barcode in barcodes) {
                 val raw = barcode.rawValue ?: continue
-                val parsed = BatonClient.parsePairDeepLink(raw)
+                val parsed = BatonClient.parsePairQr(raw)
                 if (parsed != null) {
                     onValid(parsed.first, parsed.second)
                     return@addOnSuccessListener

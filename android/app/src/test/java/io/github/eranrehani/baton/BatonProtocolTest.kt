@@ -21,6 +21,24 @@ private class FakePairingStore(
 class BatonProtocolTest {
 
     @Test
+    fun parsePairQr_acceptsDeepLinkAndHttpsPhoneUrl() {
+        assertEquals(
+            "https://box.tailnet.ts.net" to "12345678",
+            BatonClient.parsePairQr("baton://pair?url=https%3A%2F%2Fbox.tailnet.ts.net&code=1234-5678"),
+        )
+        assertEquals(
+            "https://box.tailnet.ts.net" to null,
+            BatonClient.parsePairQr("https://box.tailnet.ts.net/phone.html"),
+        )
+        assertEquals(
+            "https://box.tailnet.ts.net" to null,
+            BatonClient.parsePairQr("https://box.tailnet.ts.net"),
+        )
+        assertNull(BatonClient.parsePairQr("http://box.tailnet.ts.net/phone.html"))
+        assertNull(BatonClient.parsePairQr("https://example.com/other/page"))
+    }
+
+    @Test
     fun parsePairDeepLink_validUrlAndCode() {
         val parsed = BatonClient.parsePairDeepLink(
             "baton://pair?url=https%3A%2F%2Fbox.tailnet.ts.net&code=1234-5678",

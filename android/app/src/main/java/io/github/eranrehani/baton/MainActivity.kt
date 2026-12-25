@@ -388,7 +388,9 @@ private fun PairScreen(
         QrScannerDialog(
             onScanned = { u, c ->
                 url = u
-                code = c
+                if (!c.isNullOrBlank()) {
+                    code = c
+                }
                 showScanner = false
                 cameraDenied = false
             },

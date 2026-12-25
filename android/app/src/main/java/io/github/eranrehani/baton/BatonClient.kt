@@ -570,6 +570,18 @@ class BatonClient(
             return normalized to code
         }
 
+        /** Accepts either `baton://pair?url=...&code=...` or Baton's HTTPS phone URL (e.g. `/phone.html`). */
+        fun parsePairQr(raw: String): Pair<String, String?>? {
+            parsePairDeepLink(raw)?.let { return it.first to it.second }
+            val uri = runCatching { URI(raw.trim()) }.getOrNull() ?: return null
+            if (uri.scheme?.equals("https", ignoreCase = true) != true) return null
+            if (uri.host.isNullOrBlank() || !uri.userInfo.isNullOrBlank() || !uri.fragment.isNullOrBlank()) return null
+            val path = (uri.path ?: "").trimEnd('/')
+            if (path.isNotEmpty() && path != "/phone.html") return null
+            val port = if (uri.port == -1) "" else ":${uri.port}"
+            return "https://${uri.host}$port" to null
+        }
+
         private fun parseQuery(raw: String?): Map<String, String> {
             if (raw.isNullOrBlank()) return emptyMap()
             return raw.split("&").mapNotNull { part ->
