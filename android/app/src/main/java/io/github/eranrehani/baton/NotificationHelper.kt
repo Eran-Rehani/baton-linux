@@ -19,6 +19,11 @@ object NotificationHelper {
     const val EXTRA_UID = "uid"
     const val EXTRA_ASK_ID = "ask_id"
     const val EXTRA_NOTIF_ID = "notif_id"
+    const val EXTRA_TITLE = "title"
+    const val EXTRA_ALLOW_ID = "allow_id"
+    const val EXTRA_DENY_ID = "deny_id"
+    const val EXTRA_ALLOW_LABEL = "allow_label"
+    const val EXTRA_DENY_LABEL = "deny_label"
 
     fun ensureChannel(context: Context) {
         val mgr = context.getSystemService(NotificationManager::class.java)
@@ -32,21 +37,35 @@ object NotificationHelper {
         mgr.createNotificationChannel(ch)
     }
 
-    fun show(context: Context, uid: String, askId: String?, title: String, body: String) {
+    internal fun requestCode(uid: String, askId: String?, kind: String): Int =
+        Triple(uid, askId.orEmpty(), kind).hashCode()
+
+    fun show(
+        context: Context,
+        uid: String,
+        askId: String?,
+        title: String,
+        body: String,
+        allowId: String = "allow",
+        denyId: String = "deny",
+        allowLabel: String = "Allow",
+        denyLabel: String = "Deny",
+    ) {
         ensureChannel(context)
-        val notifId = (uid + (askId ?: "")).hashCode()
+        val notifId = requestCode(uid, askId, "notif")
         val openIntent = PendingIntent.getActivity(
             context,
             notifId,
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_UID, uid)
+                putExtra(EXTRA_TITLE, title)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_baton)
             .setContentTitle(title)
             .setContentText(body.ifBlank { "Open Baton to inspect" })
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -56,28 +75,36 @@ object NotificationHelper {
         if (!askId.isNullOrBlank()) {
             val approve = PendingIntent.getBroadcast(
                 context,
-                notifId + 1,
+                requestCode(uid, askId, "allow"),
                 Intent(context, ApprovalReceiver::class.java).apply {
                     action = ACTION_APPROVE
                     putExtra(EXTRA_UID, uid)
                     putExtra(EXTRA_ASK_ID, askId)
                     putExtra(EXTRA_NOTIF_ID, notifId)
+                    putExtra(EXTRA_ALLOW_ID, allowId)
+                    putExtra(EXTRA_DENY_ID, denyId)
+                    putExtra(EXTRA_ALLOW_LABEL, allowLabel)
+                    putExtra(EXTRA_DENY_LABEL, denyLabel)
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val deny = PendingIntent.getBroadcast(
                 context,
-                notifId + 2,
+                requestCode(uid, askId, "deny"),
                 Intent(context, ApprovalReceiver::class.java).apply {
                     action = ACTION_DENY
                     putExtra(EXTRA_UID, uid)
                     putExtra(EXTRA_ASK_ID, askId)
                     putExtra(EXTRA_NOTIF_ID, notifId)
+                    putExtra(EXTRA_ALLOW_ID, allowId)
+                    putExtra(EXTRA_DENY_ID, denyId)
+                    putExtra(EXTRA_ALLOW_LABEL, allowLabel)
+                    putExtra(EXTRA_DENY_LABEL, denyLabel)
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            builder.addAction(0, "Allow", approve)
-            builder.addAction(0, "Deny", deny)
+            builder.addAction(0, allowLabel, approve)
+            builder.addAction(0, denyLabel, deny)
         }
 
         runCatching {
@@ -90,28 +117,42 @@ class ApprovalReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val uid = intent.getStringExtra(NotificationHelper.EXTRA_UID) ?: return
         val askId = intent.getStringExtra(NotificationHelper.EXTRA_ASK_ID) ?: return
-        val notifId = intent.getIntExtra(NotificationHelper.EXTRA_NOTIF_ID, 0)
-        val choice = if (intent.action == NotificationHelper.ACTION_APPROVE) "allow" else "deny"
+        val notifId = intent.getIntExtra(
+            NotificationHelper.EXTRA_NOTIF_ID,
+            NotificationHelper.requestCode(uid, askId, "notif"),
+        )
+        val allowId = intent.getStringExtra(NotificationHelper.EXTRA_ALLOW_ID) ?: "allow"
+        val denyId = intent.getStringExtra(NotificationHelper.EXTRA_DENY_ID) ?: "deny"
+        val choice = if (intent.action == NotificationHelper.ACTION_APPROVE) allowId else denyId
 
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
+            var client: BatonClient? = null
             try {
                 val store = SecureStore(context.applicationContext)
-                val ok = BatonClient(store).answerOneShot(uid, askId, choice)
-                if (ok) {
-                    NotificationManagerCompat.from(context).cancel(notifId)
-                } else {
+                client = BatonClient(store)
+                val ok = client.answerOneShot(uid, askId, choice)
+                NotificationManagerCompat.from(context).cancel(notifId)
+                if (!ok) {
                     NotificationHelper.show(
                         context,
                         uid,
-                        askId,
+                        null,
                         "Baton: could not deliver $choice",
                         "Tap to open and retry over Tailscale.",
                     )
                 }
             } catch (_: Exception) {
-                NotificationHelper.show(context, uid, askId, "Baton: action failed", "Open Baton to retry.")
+                NotificationManagerCompat.from(context).cancel(notifId)
+                NotificationHelper.show(
+                    context,
+                    uid,
+                    null,
+                    "Baton: action failed",
+                    "Open Baton to retry.",
+                )
             } finally {
+                client?.destroy()
                 pending.finish()
             }
         }
