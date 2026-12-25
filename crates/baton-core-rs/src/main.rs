@@ -5,6 +5,8 @@ mod activity;
 #[allow(dead_code)]
 mod advice;
 #[allow(dead_code)]
+mod api;
+#[allow(dead_code)]
 mod away;
 #[allow(dead_code)]
 mod claude_driver;
