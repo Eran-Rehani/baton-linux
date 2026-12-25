@@ -618,10 +618,60 @@ async fn main() -> std::io::Result<()> {
         getrandom::getrandom(&mut bytes).map_err(|_| std::io::Error::other("OS randomness unavailable"))?;
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     };
+fn write_core_json(dir: &FsPath, port: u16, token: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(dir)?;
+    let path = dir.join("core.json");
+    let pid = std::process::id();
+    let tmp = dir.join(format!("core.json.{pid}.tmp"));
+    let body = json!({
+        "port": port,
+        "token": token,
+        "pid": pid,
+        "runtime": "rust",
+    });
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(body.to_string().as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+struct CoreJsonGuard {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl Drop for CoreJsonGuard {
+    fn drop(&mut self) {
+        let same_pid = fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("pid").and_then(Value::as_u64))
+            .map(|p| p == self.pid as u64)
+            .unwrap_or(false);
+        if same_pid {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
         .await?;
     let bound_port = listener.local_addr()?.port();
     let (hub, runtime) = initialize_api()?;
+    let core_json_path = write_core_json(&data_dir(), bound_port, &token)?;
+    let _core_guard = CoreJsonGuard {
+        path: core_json_path,
+        pid: std::process::id(),
+    };
     let state = Arc::new(AppState {
         token,
         ui_dir: find_ui_dir(),

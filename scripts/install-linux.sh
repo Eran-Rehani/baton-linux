@@ -33,14 +33,19 @@ DESKTOP
   echo "Wrote desktop entry: ~/.local/share/applications/baton.desktop"
 fi
 
-cat > "$HOME/.config/systemd/user/baton.service" <<'UNIT'
+CORE_BIN=baton-core-rs
+if [ ! -e "$HOME/.local/bin/$CORE_BIN" ]; then
+  CORE_BIN=baton-core
+fi
+
+cat > "$HOME/.config/systemd/user/baton.service" <<UNIT
 [Unit]
 Description=Baton AI coding agent coordinator
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/baton-core
+ExecStart=%h/.local/bin/$CORE_BIN
 Environment=BATON_KEEP=1
 Environment=BATON_PORT=47800
 Restart=on-failure
@@ -51,6 +56,7 @@ WantedBy=default.target
 UNIT
 
 echo "Installed baton-core to ~/.local/bin/baton-core"
+echo "Configured systemd backend: $CORE_BIN"
 echo "Installed UI assets to ~/.local/share/baton/ui"
 echo "Wrote systemd user unit: ~/.config/systemd/user/baton.service"
 echo "To enable & start: systemctl --user daemon-reload && systemctl --user enable --now baton.service"

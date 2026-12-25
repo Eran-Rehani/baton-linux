@@ -50,15 +50,25 @@ fn read_core_url() -> Option<String> {
 }
 
 fn core_bin() -> PathBuf {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("baton-core");
-            if sibling.exists() {
-                return sibling;
+    let home_bin = env::home_dir()
+        .filter(|p| p.is_absolute())
+        .expect("No absolute home directory")
+        .join(".local/bin");
+    let sibling_bin = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from));
+
+    for name in ["baton-core-rs", "baton-core"] {
+        let sibling = sibling_bin.as_ref().map(|dir| dir.join(name));
+        let installed = home_bin.join(name);
+        for candidate in sibling.into_iter().chain(std::iter::once(installed)) {
+            if candidate.exists() {
+                return candidate;
             }
         }
     }
-    env::home_dir().filter(|p| p.is_absolute()).expect("No absolute home directory").join(".local/bin/baton-core")
+
+    home_bin.join("baton-core-rs")
 }
 
 fn ensure_core_url() -> Result<String, String> {
@@ -67,14 +77,17 @@ fn ensure_core_url() -> Result<String, String> {
     }
     let bin = core_bin();
     if !bin.exists() {
-        return Err(format!("baton-core not found at {}", bin.display()));
+        return Err(format!(
+            "neither baton-core-rs nor baton-core was found (checked beside the shell and in ~/.local/bin; last checked {})",
+            bin.display()
+        ));
     }
     Command::new(&bin)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("failed to start baton-core: {e}"))?;
+        .map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
 
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
@@ -83,7 +96,7 @@ fn ensure_core_url() -> Result<String, String> {
         }
         thread::sleep(Duration::from_millis(120));
     }
-    Err("baton-core did not become ready within 12s".into())
+    Err(format!("{} did not become ready within 12s", bin.display()))
 }
 
 fn open_external(uri: &str) {
