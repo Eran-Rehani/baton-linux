@@ -40,3 +40,21 @@ jobs:
         run: bun x tsc -p .
       - name: Build UI bundle
         run: bash scripts/build-ui.sh
+
+  contracts:
+    name: RPC contract & live cookie/boot/phones smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+      - name: Install SQLite dev library
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - name: Static UI/Android <-> Rust RPC contract check
+        run: python3 scripts/check-contracts.py
+      - name: Build UI bundle
+        run: bun install --frozen-lockfile && bash scripts/build-ui.sh
+      - name: Build baton-core-rs (release)
+        run: cargo build --release --manifest-path crates/Cargo.toml -p baton-core-rs
+      - name: Live cookie/asset/boot/phones smoke test
+        run: python3 scripts/check-contracts.py --smoke --bin crates/target/release/baton-core-rs

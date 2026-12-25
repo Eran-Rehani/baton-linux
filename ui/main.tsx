@@ -130,7 +130,7 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     return commands.terminal();
   }
-  if (isNative || !e.metaKey) return;
+  if (isNative || !(e.metaKey || e.ctrlKey)) return;
   const k = e.key.toLowerCase(),
     m: Record<string, string> = {
       k: "palette",

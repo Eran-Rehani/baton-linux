@@ -192,7 +192,7 @@ export function Sidebar() {
           sm
           kind={`quiet ${view.value.v === "settings" ? "on" : ""}`}
           icon="settings"
-          title="Settings (⌘,)"
+          title="Settings (Ctrl+,)"
           onClick={() => go({ v: "settings" })}
         />
       </div>

@@ -1465,12 +1465,18 @@ impl Hub {
     fn public_accounts(&self) -> Vec<Value> {
         read_lock(&self.inner.accounts)
             .iter()
-            .filter_map(|a| serde_json::to_value(a).ok())
-            .map(|mut v| {
+            .filter_map(|a| {
+                let mut v = serde_json::to_value(a).ok()?;
                 if let Some(o) = v.as_object_mut() {
                     o.remove("accountFile");
+                    if !o.contains_key("installed") || o["installed"].is_null() {
+                        o.insert(
+                            "installed".into(),
+                            json!(crate::baton_env::which(&a.bin, None).is_some()),
+                        );
+                    }
                 }
-                v
+                Some(v)
             })
             .collect()
     }
@@ -1627,7 +1633,7 @@ impl Hub {
         self.emit(json!({"t":"badge","n":self.attention().len()}));
     }
 
-    fn emit(&self, event: Value) {
+    pub(crate) fn emit(&self, event: Value) {
         let _ = self.inner.events.send(event);
     }
 

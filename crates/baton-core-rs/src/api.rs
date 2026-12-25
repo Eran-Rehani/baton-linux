@@ -4,8 +4,8 @@
 //! Rust implementation are intentionally closed and return `ApiError::Unsupported`.
 
 use crate::{
-    baton_env, config, connections, db, drivers, git, hub, insights, policy, pty, quota, relay,
-    ssh, systems, transcript,
+    baton_env, config, connections, db, devices, drivers, git, hub, insights, policy, pty, quota,
+    relay, ssh, systems, tailnet, transcript,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -20,6 +20,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// shorthand property.
 pub const API_METHODS: &[&str] = &[
     "boot",
+    "phones",
+    "phonesOn",
+    "pairStart",
+    "pairCancel",
+    "phoneSet",
+    "phoneRemove",
+    "phoneTest",
     "hello",
     "open",
     "close",
@@ -109,6 +116,13 @@ pub const API_METHODS: &[&str] = &[
 /// do not count as an API equivalent.
 pub const IMPLEMENTED_METHODS: &[&str] = &[
     "boot",
+    "phones",
+    "phonesOn",
+    "pairStart",
+    "pairCancel",
+    "phoneSet",
+    "phoneRemove",
+    "phoneTest",
     "hello",
     "open",
     "close",
@@ -1957,8 +1971,164 @@ pub async fn dispatch(
             }
             Ok(json!({"ok": true, "stay": stay}))
         }
+        "phones" => phones_status(ctx),
+        "phonesOn" => {
+            let on = params.get("on").and_then(Value::as_bool).unwrap_or(false);
+            let mut st = phones_status(ctx)?;
+            if let Some(o) = st.as_object_mut() {
+                o.insert("on".into(), json!(on));
+            }
+            Ok(st)
+        }
+        "pairStart" => {
+            let scope = if optional_string(&params, "scope") == Some("view") {
+                devices::Scope::View
+            } else {
+                devices::Scope::Act
+            };
+            let offer = devices::offer_code(scope);
+            Ok(json!({ "code": offer.code, "until": offer.until }))
+        }
+        "pairCancel" => {
+            devices::cancel_code();
+            Ok(json!({ "ok": true }))
+        }
+        "phoneSet" => {
+            let dev_id = id();
+            let scope = if optional_string(&params, "scope") == Some("view") {
+                "view"
+            } else {
+                "act"
+            };
+            if dev_id.is_empty() {
+                return Err(ApiError::Invalid("Device id required".into()));
+            }
+            ctx.db
+                .execute(
+                    "UPDATE devices SET scope = ?1 WHERE id = ?2",
+                    rusqlite::params![scope, dev_id],
+                )
+                .map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
+        "phoneRemove" => {
+            let dev_id = id();
+            if dev_id.is_empty() {
+                return Err(ApiError::Invalid("Device id required".into()));
+            }
+            ctx.db
+                .execute("DELETE FROM devices WHERE id = ?1", rusqlite::params![dev_id])
+                .map_err(internal)?;
+            Ok(json!({ "ok": true }))
+        }
+        "phoneTest" => {
+            ctx.hub.emit(json!({
+                "t": "notify",
+                "kind": "info",
+                "uid": "baton",
+                "title": "Baton test notification",
+                "body": "Phone alerts are working.",
+                "seen": false,
+            }));
+            Ok(json!({ "ok": true }))
+        }
         _ => Err(ApiError::unsupported(method)),
     }
+}
+
+fn phones_status(ctx: &ApiContext<'_>) -> Result<Value, ApiError> {
+    let _ = devices::begin_devices(ctx.db);
+    let ts = tailnet::tailnet();
+    let gate_port = std::env::var("BATON_GATE_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    let on = gate_port.is_some();
+    let port = gate_port.unwrap_or(47615);
+    let host = std::env::var("BATON_GATE_HOST")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ts.name.clone());
+    let target = format!("http://127.0.0.1:{port}");
+    let serve = if ts.running && !host.is_empty() {
+        tailnet::serving(&host, &target)
+    } else {
+        tailnet::Serving::Free
+    };
+    let ready = on && ts.running && ts.https && !host.is_empty();
+    let why = if !ts.installed {
+        "Install Tailscale to connect a phone.".to_string()
+    } else if !ts.running {
+        "Start Tailscale to connect a phone.".to_string()
+    } else if !on {
+        "Set BATON_GATE_PORT=47615 in baton.service and restart.".to_string()
+    } else if !ts.https {
+        "Enable HTTPS in your Tailscale admin console.".to_string()
+    } else if serve == tailnet::Serving::Free {
+        format!("Run: sudo tailscale serve --bg {target}")
+    } else {
+        String::new()
+    };
+    let url = if !host.is_empty() {
+        format!("https://{host}")
+    } else {
+        String::new()
+    };
+    let link = if !url.is_empty() {
+        format!("{url}/phone.html")
+    } else {
+        String::new()
+    };
+    let pairing = devices::pairing_until().map(|until| json!({ "until": until }));
+    let mut devs = Vec::new();
+    if let Ok(mut stmt) = ctx.db.prepare(
+        "SELECT id, COALESCE(name,'Phone'), COALESCE(scope,'view'), COALESCE(lastSeen,0), COALESCE(details,0), push IS NOT NULL AND push != '' FROM devices ORDER BY lastSeen DESC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "scope": r.get::<_, String>(2)?,
+                "lastSeen": r.get::<_, i64>(3)?,
+                "details": r.get::<_, i64>(4)? != 0,
+                "push": r.get::<_, bool>(5)?,
+                "online": false,
+            }))
+        }) {
+            devs = rows.filter_map(Result::ok).collect();
+        }
+    }
+    let mut activity = Vec::new();
+    if let Ok(mut stmt) = ctx.db.prepare(
+        "SELECT COALESCE(at,0), COALESCE(device,''), COALESCE(action,''), COALESCE(target,'') FROM audit ORDER BY at DESC LIMIT 30",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok(json!({
+                "at": r.get::<_, i64>(0)?,
+                "device": r.get::<_, String>(1)?,
+                "action": r.get::<_, String>(2)?,
+                "target": r.get::<_, String>(3)?,
+            }))
+        }) {
+            activity = rows.filter_map(Result::ok).collect();
+        }
+    }
+    Ok(json!({
+        "on": on,
+        "ready": ready,
+        "why": why,
+        "link": link,
+        "url": url,
+        "tailscale": {
+            "installed": ts.installed,
+            "running": ts.running,
+            "https": ts.https,
+            "phones": ts.phones,
+        },
+        "pairing": pairing,
+        "devices": devs,
+        "activity": activity,
+    }))
 }
 
 /// Approximates `projectOf()` from `core/hub.ts`: the nearest directory with
@@ -2726,6 +2896,13 @@ mod tests {
     fn inventory_matches_the_complete_typescript_rpc_table() {
         let expected = [
             "boot",
+            "phones",
+            "phonesOn",
+            "pairStart",
+            "pairCancel",
+            "phoneSet",
+            "phoneRemove",
+            "phoneTest",
             "hello",
             "open",
             "close",
