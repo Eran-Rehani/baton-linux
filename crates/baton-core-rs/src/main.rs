@@ -18,7 +18,7 @@ mod claude_parse;
 mod codex;
 #[allow(dead_code)]
 mod config;
-#[allow(dead_code)]
+#[allow(unused)]
 mod connections;
 #[allow(dead_code)]
 mod db;
@@ -93,6 +93,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
@@ -121,6 +122,7 @@ struct AppState {
     api: Arc<Mutex<ApiRuntime>>,
 }
 
+#[cfg(test)]
 fn eq_ct(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
@@ -166,6 +168,7 @@ fn open_ro(db_path: &FsPath) -> Option<Connection> {
     Some(conn)
 }
 
+#[cfg(test)]
 fn list_sessions(conn: &Connection, limit: usize) -> Vec<Value> {
     let sql = "
         SELECT s.uid, s.account, s.id, COALESCE(s.cwd,''), COALESCE(m.title, s.title, ''),

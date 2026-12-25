@@ -4,13 +4,15 @@
 //! Rust implementation are intentionally closed and return `ApiError::Unsupported`.
 
 use crate::{
-    baton_env, config, db, git, hub, insights, policy, pty, quota, relay, systems, transcript,
+    baton_env, config, connections, db, git, hub, insights, policy, pty, quota, relay, systems,
+    transcript,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -149,6 +151,17 @@ pub const IMPLEMENTED_METHODS: &[&str] = &[
     "termEnd",
     "ui",
     "status",
+    "files",
+    "connectionAdd",
+    "connectionLogin",
+    "connectionCancel",
+    "connectionSet",
+    "connectionRemove",
+    "connectionInfo",
+    "projectAdd",
+    "projectRemove",
+    "reveal",
+    "openPath",
 ];
 
 pub const UNSUPPORTED_METHODS: &[&str] = &[
@@ -167,7 +180,6 @@ pub const UNSUPPORTED_METHODS: &[&str] = &[
     "exportMd",
     "fireTrigger",
     "caps",
-    "files",
     "machines",
     "machineJob",
     "machineLog",
@@ -180,16 +192,6 @@ pub const UNSUPPORTED_METHODS: &[&str] = &[
     "machineLogin",
     "machineAdd",
     "machineRemove",
-    "connectionAdd",
-    "connectionLogin",
-    "connectionCancel",
-    "connectionSet",
-    "connectionRemove",
-    "connectionInfo",
-    "projectAdd",
-    "projectRemove",
-    "reveal",
-    "openPath",
     "quotabar",
     "quit",
 ];
@@ -713,8 +715,101 @@ pub async fn dispatch(
                 "phones": false,
             }))
         }
+        "connectionAdd" => {
+            connections::connection_add(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "connectionLogin" => {
+            connections::connection_login(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "connectionCancel" => {
+            connections::connection_cancel(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "connectionSet" => {
+            connections::connection_set(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "connectionRemove" => {
+            connections::connection_remove(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "connectionInfo" => {
+            connections::connection_info(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "projectAdd" => {
+            connections::project_add_rpc(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "projectRemove" => {
+            connections::project_remove_rpc(&params).map_err(|e| ApiError::Internal(e.to_string()))
+        }
+        "files" => {
+            let cwd = string(&params, "cwd");
+            let query = string(&params, "q").to_ascii_lowercase();
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .min(200) as usize;
+            let root = if cwd.is_empty() {
+                ctx.home.to_path_buf()
+            } else {
+                baton_env::expand(cwd)
+            };
+            let listed = Command::new("git")
+                .args(["ls-files", "-z"])
+                .current_dir(&root)
+                .output();
+            let mut scored: Vec<(i32, String)> = Vec::new();
+            if let Ok(out) = listed {
+                if out.status.success() {
+                    for raw in out.stdout.split(|b| *b == 0) {
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        if let Ok(rel) = std::str::from_utf8(raw) {
+                            let score = git::score_file(rel, &query);
+                            if score >= 0 {
+                                scored.push((score, rel.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let items: Vec<String> = scored.into_iter().take(limit).map(|(_, p)| p).collect();
+            Ok(json!(items))
+        }
+        "reveal" | "openPath" => {
+            let raw = string(&params, "path");
+            if raw.is_empty() {
+                return Err(ApiError::Invalid("Missing path".into()));
+            }
+            let target = safe_home_path(ctx.home, raw)?;
+            let open_target = if method == "reveal" {
+                target.parent().unwrap_or(&target).to_path_buf()
+            } else {
+                target
+            };
+            Command::new("/usr/bin/xdg-open")
+                .arg(&open_target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| ApiError::Internal(format!("xdg-open failed: {e}")))?;
+            Ok(Value::Null)
+        }
         _ => Err(ApiError::unsupported(method)),
     }
+}
+
+fn safe_home_path(home: &Path, raw: &str) -> Result<PathBuf, ApiError> {
+    let expanded = baton_env::expand(raw);
+    let canon_home = std::fs::canonicalize(home)
+        .map_err(|e| ApiError::Internal(format!("Cannot resolve home dir: {e}")))?;
+    let canon_target = std::fs::canonicalize(&expanded)
+        .map_err(|_| ApiError::Invalid("Path does not exist".into()))?;
+    if !canon_target.starts_with(&canon_home) {
+        return Err(ApiError::Invalid("Path must be inside the home directory".into()));
+    }
+    Ok(canon_target)
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> &'a str {
