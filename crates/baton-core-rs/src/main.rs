@@ -1,6 +1,8 @@
 #[allow(dead_code)]
 mod acp;
 #[allow(dead_code)]
+mod away;
+#[allow(dead_code)]
 mod claude_driver;
 #[allow(dead_code)]
 mod claude_parse;
@@ -14,15 +16,27 @@ mod devices;
 #[path = "env.rs"]
 mod baton_env;
 #[allow(dead_code)]
+mod gateway;
+#[allow(dead_code)]
 mod git;
 #[allow(dead_code)]
 mod insights;
+#[allow(dead_code)]
+mod machines;
+#[allow(dead_code)]
+mod mcp_door;
 #[allow(dead_code)]
 mod pi_driver;
 #[allow(dead_code)]
 mod policy;
 #[allow(dead_code)]
+mod relay;
+#[allow(dead_code)]
+mod remote;
+#[allow(dead_code)]
 mod rpc_proc;
+#[allow(dead_code)]
+mod security;
 #[allow(dead_code)]
 mod ssh;
 #[allow(dead_code)]
