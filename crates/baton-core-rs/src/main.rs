@@ -948,9 +948,10 @@ async fn main() -> std::io::Result<()> {
     let token = if let Some(token) = env::var("BATON_TOKEN").ok().filter(|s| !s.is_empty()) {
         token
     } else {
-        let mut bytes = [0u8; 32];
+        const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+        let mut bytes = [0u8; 52];
         getrandom::getrandom(&mut bytes).map_err(|_| std::io::Error::other("OS randomness unavailable"))?;
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        bytes.iter().map(|b| BASE32[(b & 31) as usize] as char).collect()
     };
 fn write_core_json(dir: &FsPath, port: u16, token: &str) -> std::io::Result<PathBuf> {
     use std::io::Write;
